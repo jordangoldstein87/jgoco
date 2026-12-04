@@ -66,7 +66,7 @@ AK.R = (function () {
         (x.bullets.length ? "<ul>" + x.bullets.map((b) => { const s = split(b); return "<li>" + (s.label ? "<b>" + esc(s.label) + ":</b> " : "") + esc(s.text) + "</li>"; }).join("") + "</ul>" : "");
     }).join(""));
     [["Education", "education"], ["Certifications", "certifications"], ["Awards", "awards"]].forEach(([t, k]) => {
-      if (r[k].length) secs.push('<div class="hs">' + t + "</div>" + r[k].map((o) => '<div class="ent"><b>' + esc(o.item) + "</b>" + (o.detail ? ", <i>" + esc(o.detail) + "</i>" : "") + (o.content ? ", " + esc(o.content) : "") + "</div>").join(""));
+      if (r[k].length) secs.push('<div class="hs">' + t + "</div>" + r[k].map((o) => '<div class="ent">' + [o.item && "<b>" + esc(o.item) + "</b>", o.detail && "<i>" + esc(o.detail) + "</i>", o.content && esc(o.content)].filter(Boolean).join(", ") + "</div>").join(""));
     });
     const body = secs.map((s, i) => '<div class="' + (i < secs.length - 1 ? "rule" : "") + '">' + s + "</div>").join("");
     // A table header repeats on every printed page, like the band on page 2 of her PDF.

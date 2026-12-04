@@ -6,7 +6,7 @@ There are two Apps Script projects:
 
 | Project | File | Runs as | What it does |
 |---|---|---|---|
-| **Portal backend** | `backend/Code.gs` | You (Jordan) | Leads, status, resumes, AI reads, company research, contacts, commutes |
+| **Portal backend** | `backend/Code.gs` | You (Jordan) | Leads, resumes, AI reads, company research, contacts, commutes |
 | **Gmail drafter** (optional) | `backend/Drafter.gs` | Alyssa | Saves emails to *her* Gmail Drafts after she signs in once |
 
 ## 1. Create the backend project
@@ -32,6 +32,8 @@ Optional:
 |---|---|
 | `AI_DAILY_LIMIT` | AI requests per day (default 40). Each AI read, company read, contact search, tailoring and email draft uses one |
 | `MAPS_API_KEY` | Live-traffic commutes (Routes API) and exact office addresses plus Google ratings (Places API (New)). Without it, the built-in Maps service still gives commute times |
+| `APOLLO_API_KEY` | Apollo people and company data on every job: who works in HR, recruiting and leadership there, plus the company's size and industry. Use a key that can run **people search**, **people match** and **organization enrich** (a master key works) |
+| `APOLLO_DAILY_LIMIT` | Apollo credits the portal may spend per day (default 20). The people search is free. Each company look-up and each **Get email** costs one credit |
 | `HUNTER_API_KEY` | A **Verify** button that checks whether a found email address is deliverable (hunter.io) |
 
 ### If you add `MAPS_API_KEY`
@@ -45,7 +47,9 @@ Optional:
 
 In the editor, choose the function `selfTest` → **Run**. Approve the permissions (Sheets, external requests, Maps). The log should show the number of leads and resume roles. It never prints secret values.
 
-The first run adds the portal's own columns to the `Leads` tab, **after column L**: Portal ID, Starred, Date applied, Follow-up date, Private notes, Portal updated. Columns A–L stay exactly as the nightly agent writes them. The script also creates these tabs as needed: `Tailored Resumes`, `AI Reads`, `Company Reads`, `Contacts`, `Commutes`, `Outreach`.
+The first run adds the portal's own columns to the `Leads` tab, **after column L**: Portal ID, Starred, Date applied, Follow-up date, Private notes, Portal updated. Columns A–L stay exactly as the nightly agent writes them. The script also creates these tabs as needed: `Tailored Resumes`, `AI Reads`, `Company Reads`, `Contacts`, `Commutes`, `Outreach`, `Apollo`.
+
+**Two lists.** The portal reads the `Leads` tab (the main list) and, if it exists, an `Under 90K` tab with the same A–L headers: good-fit roles that pay less, kept apart so they never crowd the main list. The nightly search fills it; the portal shows it behind an **Under $90K** switch on the jobs page. The nightly email reads only `Leads`.
 
 ## 4. Deploy the backend
 
@@ -100,7 +104,8 @@ Copy `site/alyssa/` into `dist/alyssa/` (or run `build-dist.sh`), review the bra
 
 ## Good to know
 
-- **AI calls** use `claude-sonnet-5-5`. Reads are cached in the Sheet, so opening a job again is free. **Refresh** spends one AI request.
+- **Opening a job researches it.** The first time a job is opened the portal runs the AI read, company research, contact search and the Apollo look-up together: up to 3 AI requests and up to 2 Apollo credits (one per company domain looked up, cached after that). Everything is cached in the Sheet, so opening it again is free. **Search again** or **Refresh** spends one more.
+- **AI calls** use `claude-sonnet-5-5`.
 - **Company research** uses Claude's web search. Glassdoor blocks scraping, so ratings and themes come from pages the search can read, with links. The portal also gives one-tap links to Glassdoor, Indeed, Reddit and news.
 - **Contact search** reports only published work contacts. Guessed emails are labeled **Pattern guess: verify**.
 - **Long AI requests** (company research, contact search) can take up to a minute or two. If Apps Script's fetch times out, the page shows a friendly error with **Try again**.

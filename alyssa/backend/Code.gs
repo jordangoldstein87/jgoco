@@ -26,10 +26,12 @@ var API_URL = 'https://api.anthropic.com/v1/messages';
 var TZ = 'America/Los_Angeles';
 
 var LEADS_TAB = 'Leads';
+var LOW_TAB = 'Under 90K';
 var BASE_TAB = 'Base Resume';
 var TAILORED_TAB = 'Tailored Resumes';
 var READS_TAB = 'AI Reads';
 var CONTACTS_TAB = 'Contacts';
+var APOLLO_TAB = 'Apollo';
 var OUTREACH_TAB = 'Outreach';
 var COMPANY_TAB = 'Company Reads';
 var COMMUTE_TAB = 'Commutes';
@@ -78,8 +80,8 @@ function doPost(e) {
 }
 
 var ACTIONS = {
-  ping: function () { return { ok: true, ai: !!prop_('ANTHROPIC_API_KEY'), verify: !!prop_('HUNTER_API_KEY'), home: !!prop_('HOME_ORIGIN'), aiLeft: aiLeft_() }; },
-  leads: function () { return { leads: readLeads_(), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY') }; },
+  ping: function () { return { ok: true, ai: !!prop_('ANTHROPIC_API_KEY'), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY'), home: !!prop_('HOME_ORIGIN'), aiLeft: aiLeft_() }; },
+  leads: function () { return { leads: readLeads_(), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY') }; },
   update: function (r) { return { lead: updateLead_(r.id, r.fields || {}) }; },
   'resume.get': function (r) { return getResume_(r.leadId); },
   'resume.save': function (r) { return saveResume_(r); },
@@ -89,10 +91,12 @@ var ACTIONS = {
   'ai.company': function (r) { return companyRead_(r.id, !!r.refresh); },
   'commute': function (r) { return commute_(r.id, !!r.refresh); },
   'job.peek': function (r) {
-    return { read: cached_(READS_TAB, r.id), company: cached_(COMPANY_TAB, r.id), contacts: cached_(CONTACTS_TAB, r.id), outreach: listOutreach_(r.id), aiLeft: aiLeft_() };
+    return { read: cached_(READS_TAB, r.id), company: cached_(COMPANY_TAB, r.id), contacts: cached_(CONTACTS_TAB, r.id), apollo: cached_(APOLLO_TAB, r.id), outreach: listOutreach_(r.id), aiLeft: aiLeft_(), apolloOn: !!prop_('APOLLO_API_KEY') };
   },
   'contacts.find': function (r) { return findContacts_(r.id, !!r.refresh); },
   'contacts.verify': function (r) { return verifyEmail_(r.email); },
+  'apollo.dig': function (r) { return apolloDig_(r.id, !!r.refresh, r.domain || ''); },
+  'apollo.reveal': function (r) { return apolloReveal_(r.id, r.personId); },
   'outreach.log': function (r) { return logOutreach_(r); },
   'outreach.list': function (r) { return { items: listOutreach_(r.id) }; },
   'draft.stash': function (r) { return stashDraft_(r); }
@@ -229,10 +233,20 @@ function linkOf_(formula, rich, value) {
   return /^https?:\/\//i.test(v) ? v : '';
 }
 
+/* Two lists with the same A–L layout: Leads (the main search) and "Under 90K" (lower-paying roles the
+   nightly scan keeps apart). The second tab is optional. */
 function readLeads_() {
   return withLock_(function () {
-    var sh = ss_().getSheetByName(LEADS_TAB);
-    if (!sh) throw userErr_('The Sheet has no "Leads" tab.');
+    var main = readTab_(LEADS_TAB, 'main');
+    if (main === null) throw userErr_('The Sheet has no "Leads" tab.');
+    return main.concat(readTab_(LOW_TAB, 'low') || []);
+  });
+}
+
+function readTab_(name, list) {
+  {
+    var sh = ss_().getSheetByName(name);
+    if (!sh) return null;
     var cols = portalCols_(sh);
     var n = sh.getLastRow() - 1;
     if (n < 1) return [];
@@ -246,7 +260,7 @@ function readLeads_() {
     var out = [];
     vals.forEach(function (row, i) {
       if (!String(row[0]).trim() && !String(row[1]).trim()) return;
-      var lead = { row: i + 2 };
+      var lead = { row: i + 2, list: list, tab: name };
       FIXED.forEach(function (f, c) { lead[f] = row[c] instanceof Date ? dateStr_(row[c]) : String(row[c] == null ? '' : row[c]).trim(); });
       lead.dateFound = dateStr_(row[10]);
       lead.link = linkOf_(formulas[i][0], rich[i][0], row[7]);
@@ -263,7 +277,7 @@ function readLeads_() {
     // New rows from the nightly agent get a stable id in the portal's own column.
     newIds.forEach(function (p) { sh.getRange(p[0], cols.id).setValue(p[1]); });
     return out;
-  });
+  }
 }
 
 function findLead_(id) {
@@ -275,7 +289,7 @@ function findLead_(id) {
 function updateLead_(id, f) {
   var lead = findLead_(id);
   return withLock_(function () {
-    var sh = ss_().getSheetByName(LEADS_TAB);
+    var sh = ss_().getSheetByName(lead.tab || LEADS_TAB);
     var cols = portalCols_(sh);
     // Find the row again by id under the lock, in case rows moved.
     var ids = sh.getRange(2, cols.id, Math.max(sh.getLastRow() - 1, 1), 1).getValues();
@@ -303,8 +317,20 @@ function updateLead_(id, f) {
 
 function cell_(v) { return String(v == null ? '' : v).trim(); }
 
+/* The Base Resume tab is Section | Item | Detail | Content. The parser accepts a few shapes and remembers
+   which one it saw, so saving writes the tab back the way it was:
+   - bullets marked "bullet" in Item (label in Detail) or in Detail (a "Lead-in: text" in Content)
+   - a role as Title | "Employer | Location | Dates" in Detail, or Title | Employer | Location/Dates, or "role" rows
+   - skills, certifications and awards as one ";"-separated row or one row each */
+var BULLET_LEAD_ = /^([^:.]{3,60}):\s+([\s\S]*)$/;
+function splitList_(s) {
+  var sep = /;/.test(s) ? ';' : /\|/.test(s) ? '|' : /•/.test(s) ? '•' : (s.split(',').length > 2 ? ',' : '');
+  if (!sep) return null;
+  return { join: sep === ',' ? ', ' : sep === '|' ? ' | ' : sep + ' ', items: s.split(sep).map(function (x) { return x.trim(); }).filter(String) };
+}
+
 function parseResume_(rows) {
-  var r = { header: {}, _headerLabels: {}, headerOther: [], summary: '', skills: [], experience: [], education: [], certifications: [], awards: [], notes: [], extra: [], _skillsJoin: '' };
+  var r = { header: {}, _headerLabels: {}, _headerSeq: [], headerOther: [], summary: '', skills: [], experience: [], education: [], certifications: [], awards: [], notes: [], extra: [], _skillsJoin: '', _listJoin: {} };
   var role = null;
   var summary = [];
   rows.forEach(function (row) {
@@ -316,30 +342,40 @@ function parseResume_(rows) {
         : /mail/.test(k) ? 'email' : /phone|tel|mobile/.test(k) ? 'phone' : /linked|url|web/.test(k) ? 'linkedin'
         : /head|tag|banner|title|brand/.test(k) ? 'headline' : '';
       var val = content || detail;
-      if (key && !r.header[key]) { r.header[key] = val; r._headerLabels[key] = [item, content ? detail : '', content ? 'content' : 'detail']; }
-      else r.headerOther.push({ item: item, detail: detail, content: content });
+      if (key && !r.header[key]) { r.header[key] = val; r._headerLabels[key] = [item, content ? detail : '', content ? 'content' : 'detail']; r._headerSeq.push(key); }
+      else { r._headerSeq.push(r.headerOther.length); r.headerOther.push({ item: item, detail: detail, content: content }); }
     } else if (/^summ/.test(sec)) {
       summary.push(content || detail || item);
     } else if (/^skill|^areas|^expert/.test(sec)) {
-      var s = content || item || detail;
-      if (/[;|•]/.test(s) || (s.split(',').length > 2)) {
-        r._skillsJoin = /;/.test(s) ? '; ' : /\|/.test(s) ? ' | ' : /•/.test(s) ? ' • ' : ', ';
-        s.split(/\s*[;|•,]\s*/).forEach(function (x) { if (x) r.skills.push(x); });
-      } else if (s) r.skills.push(s);
+      var s = content || item || detail, L = splitList_(s);
+      if (L) { r._skillsJoin = L.join; r.skills = r.skills.concat(L.items); }
+      else if (s) r.skills.push(s);
     } else if (/^exp|^work|^prof/.test(sec)) {
-      if (item.toLowerCase() === 'bullet') {
+      if (item.toLowerCase() === 'bullet' || (!item && detail.toLowerCase() === 'bullet')) {
         if (!role) { role = { title: '', org: '', meta: '', bullets: [] }; r.experience.push(role); }
-        role.bullets.push({ label: detail, text: content });
+        if (item) role.bullets.push({ label: detail, text: content });
+        else {
+          r._bulletInDetail = true;
+          var m = content.match(BULLET_LEAD_);
+          role.bullets.push(m ? { label: m[1], text: m[2] } : { label: '', text: content });
+        }
       } else if (item.toLowerCase() === 'role') {
         role = { title: detail, org: '', meta: content, bullets: [], _shape: 'role' };
+        r.experience.push(role);
+      } else if (!content && / \| /.test(detail)) {
+        var parts = detail.split(/\s+\|\s+/);
+        role = { title: item, org: parts[0], meta: parts.slice(1).join(' | '), bullets: [], _shape: 'piped' };
         r.experience.push(role);
       } else {
         role = { title: item, org: detail, meta: content, bullets: [] };
         r.experience.push(role);
       }
-    } else if (/^educ/.test(sec)) r.education.push({ item: item, detail: detail, content: content });
-    else if (/^cert|^licen/.test(sec)) r.certifications.push({ item: item, detail: detail, content: content });
-    else if (/^award|^honor/.test(sec)) r.awards.push({ item: item, detail: detail, content: content });
+    } else if (/^educ|^cert|^licen|^award|^honor/.test(sec)) {
+      var list = /^educ/.test(sec) ? 'education' : /^award|^honor/.test(sec) ? 'awards' : 'certifications';
+      var LL = !item && !detail && /;/.test(content) ? splitList_(content) : null;
+      if (LL) { r._listJoin[list] = LL.join; LL.items.forEach(function (x) { r[list].push({ item: '', detail: '', content: x }); }); }
+      else r[list].push({ item: item, detail: detail, content: content });
+    }
     else if (/^note/.test(sec)) r.notes.push({ item: item, detail: detail, content: content });
     else r.extra.push([cell_(row[0]), item, detail, content]);
   });
@@ -350,24 +386,35 @@ function parseResume_(rows) {
 function resumeToRows_(r) {
   var rows = [];
   var H = r.header || {};
-  [['Name', 'name'], ['Credentials', 'credentials'], ['Location', 'location'], ['Email', 'email'], ['Phone', 'phone'], ['LinkedIn', 'linkedin'], ['Headline', 'headline']]
-    .forEach(function (p) {
-      if (!H[p[1]]) return;
-      var lab = (r._headerLabels || {})[p[1]]; // keep the Sheet's own label and column
-      if (lab && lab[2] === 'detail') rows.push(['Header', lab[0], H[p[1]], '']);
-      else rows.push(['Header', lab ? lab[0] : p[0], lab ? lab[1] : '', H[p[1]]]);
-    });
-  (r.headerOther || []).forEach(function (o) { rows.push(['Header', o.item || '', o.detail || '', o.content || '']); });
+  var NAMES = { name: 'Name', credentials: 'Credentials', location: 'Location', email: 'Email', phone: 'Phone', linkedin: 'LinkedIn', headline: 'Headline' };
+  var other = r.headerOther || [], seq = (r._headerSeq || []).slice();
+  Object.keys(NAMES).forEach(function (k) { if (seq.indexOf(k) < 0) seq.push(k); });           // fields added in the editor
+  other.forEach(function (o, i) { if (seq.indexOf(i) < 0) seq.push(i); });
+  seq.forEach(function (k) {
+    if (typeof k === 'number') { var o = other[k]; if (o) rows.push(['Header', o.item || '', o.detail || '', o.content || '']); return; }
+    if (!H[k]) return;
+    var lab = (r._headerLabels || {})[k]; // keep the Sheet's own label and column
+    if (lab && lab[2] === 'detail') rows.push(['Header', lab[0], H[k], '']);
+    else rows.push(['Header', lab ? lab[0] : NAMES[k], lab ? lab[1] : '', H[k]]);
+  });
   String(r.summary || '').split('\n').forEach(function (p) { if (p.trim()) rows.push(['Summary', '', '', p.trim()]); });
   if (r._skillsJoin) rows.push(['Skills', '', '', (r.skills || []).join(r._skillsJoin)]);
   else (r.skills || []).forEach(function (s) { rows.push(['Skills', '', '', s]); });
   (r.experience || []).forEach(function (x) {
     if (x._shape === 'role') rows.push(['Experience', 'role', x.title || '', x.meta || '']);
+    else if (x._shape === 'piped') rows.push(['Experience', x.title || '', [x.org, x.meta].filter(String).join(' | '), '']);
     else rows.push(['Experience', x.title || '', x.org || '', x.meta || '']);
-    (x.bullets || []).forEach(function (b) { rows.push(['Experience', 'bullet', b.label || '', b.text || '']); });
+    (x.bullets || []).forEach(function (b) {
+      if (r._bulletInDetail) rows.push(['Experience', '', 'bullet', (b.label ? b.label + ': ' : '') + (b.text || '')]);
+      else rows.push(['Experience', 'bullet', b.label || '', b.text || '']);
+    });
   });
+  var J = r._listJoin || {};
   [['Education', 'education'], ['Certifications', 'certifications'], ['Awards', 'awards'], ['Note', 'notes']].forEach(function (p) {
-    (r[p[1]] || []).forEach(function (o) { rows.push([p[0], o.item || '', o.detail || '', o.content || '']); });
+    var list = r[p[1]] || [];
+    var simple = list.every(function (o) { return !o.item && !o.detail; });
+    if (J[p[1]] && simple) { if (list.length) rows.push([p[0], '', '', list.map(function (o) { return o.content || ''; }).filter(String).join(J[p[1]])]); }
+    else list.forEach(function (o) { rows.push([p[0], o.item || '', o.detail || '', o.content || '']); });
   });
   (r.extra || []).forEach(function (row) { rows.push(row); });
   return rows;
@@ -686,8 +733,9 @@ function findContacts_(id, refresh) {
     'a work email only if it is published (status "listed") or, if you found the company\'s email format, a guess in that format (status "pattern_guess"), ' +
     'otherwise status "none", and the URL where you found them. Also give the company\'s email format if you found evidence of it, and 2-4 practical tips ' +
     '(for example a general careers inbox, or to message on LinkedIn first).\n' +
+    'Also give the website domain (like example.com) of the hiring company and, for an agency post, of the agency, if you can tell.\n' +
     'Do at most 5 searches. End your answer with one JSON object in a ```json block, shaped exactly like:\n' +
-    '{"hiring_org":"","is_agency":false,"agency":"","people":[{"name":"","title":"","org":"","linkedin":"","email":"","email_status":"listed|pattern_guess|none","source":"","why":""}],' +
+    '{"hiring_org":"","hiring_domain":"","is_agency":false,"agency":"","agency_domain":"","people":[{"name":"","title":"","org":"","linkedin":"","email":"","email_status":"listed|pattern_guess|none","source":"","why":""}],' +
     '"email_format":{"pattern":"","domain":"","source":""},"general_inbox":"","tips":[""]}';
   var found = webJson_(system, user, 5, 3, 'The contact search');
   found.people = (found.people || []).filter(function (p) { return p && p.name; }).map(function (p) {
@@ -700,6 +748,122 @@ function findContacts_(id, refresh) {
   found.generated = now_();
   putCache_(CONTACTS_TAB, id, found);
   return { contacts: found, cached: false, aiLeft: aiLeft_() };
+}
+
+/* ---------- Apollo: the people behind the posting ----------
+   People search is free. A company profile or one person's work email costs Apollo credits, capped per day
+   by APOLLO_DAILY_LIMIT (default 20). Results are cached in the Apollo tab, one row per lead. */
+var APOLLO_TITLES = ['talent acquisition', 'recruiter', 'recruiting', 'human resources', 'hr director', 'hr manager', 'people and culture',
+  'people operations', 'chief people officer', 'learning and development', 'training director'];
+var JOB_BOARDS_ = /(^|\.)(linkedin|indeed|ziprecruiter|glassdoor|monster|simplyhired|careerbuilder|crelate|lever|greenhouse|workday|myworkdayjobs|icims|jobvite|smartrecruiters|paylocity|paycomonline|adp|ultipro|bamboohr|culinaryagents|poachedjobs|harri|hcareers|edtech|chart|google)\./i;
+
+function apollo_(method, path, params) {
+  var key = prop_('APOLLO_API_KEY');
+  if (!key) throw userErr_('Apollo is not set up yet (no APOLLO_API_KEY in Script Properties).');
+  var q = [];
+  Object.keys(params || {}).forEach(function (k) {
+    var v = params[k];
+    if (v === '' || v == null) return;
+    if (Array.isArray(v)) v.forEach(function (x) { q.push(encodeURIComponent(k + '[]') + '=' + encodeURIComponent(x)); });
+    else q.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+  });
+  var opt = { method: method, muteHttpExceptions: true, headers: { 'x-api-key': key, 'Cache-Control': 'no-cache', accept: 'application/json' } };
+  if (method === 'post') { opt.contentType = 'application/json'; opt.payload = '{}'; }
+  var res = UrlFetchApp.fetch('https://api.apollo.io/api/v1/' + path + (q.length ? '?' + q.join('&') : ''), opt);
+  var code = res.getResponseCode(), body = {};
+  try { body = JSON.parse(res.getContentText()); } catch (e) {}
+  if (code === 401) throw userErr_('Apollo did not accept the API key. Jordan needs to check APOLLO_API_KEY.');
+  if (code === 403) throw userErr_('The Apollo key is not allowed to use this search. Jordan can enable it for the key in Apollo, or use a master key.');
+  if (code === 429) throw userErr_('Apollo is busy (rate limit). Try again in a few minutes.');
+  if (code === 422) throw userErr_('Apollo could not run that search.');
+  if (code >= 400) throw userErr_('Apollo had a problem (' + code + '). Try again later.');
+  return body;
+}
+
+function spendApollo_(n) {
+  withLock_(function () {
+    var props = PropertiesService.getScriptProperties();
+    var key = 'APOLLO_USED_' + today_();
+    var limit = Number(props.getProperty('APOLLO_DAILY_LIMIT') || 20);
+    var used = Number(props.getProperty(key) || 0);
+    if (used + n > limit) throw userErr_('That is all ' + limit + ' Apollo credits for today. They reset at midnight.');
+    props.setProperty(key, String(used + n));
+    Object.keys(props.getProperties()).forEach(function (k) { if (/^APOLLO_USED_/.test(k) && k !== key) props.deleteProperty(k); });
+  });
+}
+function apolloLeft_() {
+  var props = PropertiesService.getScriptProperties();
+  return Math.max(0, Number(props.getProperty('APOLLO_DAILY_LIMIT') || 20) - Number(props.getProperty('APOLLO_USED_' + today_()) || 0));
+}
+
+function cleanDomain_(d) {
+  d = String(d || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/^@/, '').split(/[\/?#]/)[0];
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d) ? d : '';
+}
+
+/* Which companies to look in: one she typed, what the contact search found, then the posting's own site. */
+function apolloDomains_(lead, typed) {
+  var out = [];
+  var add = function (d, role) { d = cleanDomain_(d); if (d && !out.some(function (x) { return x.domain === d; })) out.push({ domain: d, role: role }); };
+  add(typed, 'company');
+  var ct = cached_(CONTACTS_TAB, lead.id) || {};
+  add(ct.hiring_domain, 'company');
+  add(ct.email_format && ct.email_format.domain, 'company');
+  if (ct.is_agency) add(ct.agency_domain, 'agency');
+  var host = cleanDomain_(lead.link);
+  if (host && !JOB_BOARDS_.test('.' + host)) add(host.split('.').slice(-2).join('.'), /recruit|staffing|search|solutions|talent/i.test(host) ? 'agency' : 'company');
+  return out.slice(0, 2);
+}
+
+function apolloDig_(id, refresh, typed) {
+  if (!refresh && !typed) { var hit = cached_(APOLLO_TAB, id); if (hit) return { apollo: hit, cached: true, apolloLeft: apolloLeft_() }; }
+  var lead = findLead_(id);
+  var domains = apolloDomains_(lead, typed);
+  if (!domains.length) return { apollo: null, needDomain: true, apolloLeft: apolloLeft_() };
+  var prev = cached_(APOLLO_TAB, id) || {};
+  var orgs = [], people = [];
+  domains.forEach(function (d) {
+    var org = (prev.orgs || []).filter(function (o) { return o.domain === d.domain; })[0];
+    if (!org) {
+      spendApollo_(1);
+      var o = (apollo_('get', 'organizations/enrich', { domain: d.domain }).organization) || null;
+      org = o ? { domain: d.domain, role: d.role, name: o.name || '', website: o.website_url || '', linkedin: o.linkedin_url || '', employees: o.estimated_num_employees || '',
+        industry: o.industry || '', city: o.city || '', state: o.state || '', founded: o.founded_year || '', about: String(o.short_description || '').slice(0, 600) } : { domain: d.domain, role: d.role, notFound: true };
+    }
+    orgs.push(org);
+    var found = apollo_('post', 'mixed_people/api_search', { q_organization_domains_list: [d.domain], person_titles: APOLLO_TITLES, include_similar_titles: 'true', per_page: 12, page: 1 }).people || [];
+    found.forEach(function (p) {
+      if (!p || !p.id) return;
+      var old = (prev.people || []).filter(function (x) { return x.id === p.id; })[0];
+      people.push(old && old.revealed ? old : { id: p.id, first: p.first_name || '', last: p.last_name_obfuscated || p.last_name || '', title: p.title || '',
+        org: (p.organization && p.organization.name) || org.name || d.domain, domain: d.domain, role: d.role, hasEmail: p.has_email === true || /^(yes|true)$/i.test(String(p.has_email)) });
+    });
+  });
+  var rank = function (p) { var t = (p.title || '').toLowerCase(); return /talent|recruit/.test(t) ? 0 : /people|human|hr\b|hr /.test(t) ? 1 : /learning|training/.test(t) ? 2 : 3; };
+  people.sort(function (a, b) { return rank(a) - rank(b); });
+  var out = { orgs: orgs, people: people.slice(0, 15), generated: now_() };
+  putCache_(APOLLO_TAB, id, out);
+  return { apollo: out, cached: false, apolloLeft: apolloLeft_() };
+}
+
+function apolloReveal_(id, personId) {
+  if (!/^[a-f0-9]{24}$/.test(String(personId || ''))) throw userErr_('That person is not from Apollo.');
+  var dig = cached_(APOLLO_TAB, id);
+  var p = dig && (dig.people || []).filter(function (x) { return x.id === personId; })[0];
+  if (!p) throw userErr_('Run Dig deeper first.');
+  if (!p.revealed) {
+    spendApollo_(1);
+    var m = apollo_('post', 'people/match', { id: personId, reveal_personal_emails: 'false', reveal_phone_number: 'false' }).person || {};
+    p.revealed = true;
+    p.name = m.name || [m.first_name, m.last_name].filter(String).join(' ') || p.first;
+    p.title = m.title || p.title;
+    p.email = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(String(m.email || '')) && !/email_not_unlocked/i.test(m.email) ? m.email : '';
+    p.emailStatus = p.email ? (m.email_status || 'unknown') : 'none';
+    p.linkedin = m.linkedin_url || '';
+    p.city = [m.city, m.state].filter(String).join(', ');
+    putCache_(APOLLO_TAB, id, dig);
+  }
+  return { person: p, apolloLeft: apolloLeft_() };
 }
 
 function verifyEmail_(email) {

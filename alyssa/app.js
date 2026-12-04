@@ -6,10 +6,9 @@
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
   const esc = AK.R.esc;
   const FITS = ["Strongest fit", "Training role", "Stretch", "Ops option"];
-  const STATUSES = ["To check", "Applied", "Interviewing", "Pass"];
   const S = {
     leads: [], aiLeft: null, verify: false,
-    f: { fit: "", status: "", newOnly: false, starred: false, q: "", sort: "date" },
+    f: { fit: "", newOnly: false, q: "", sort: "date", list: "main" },
     job: {},        // per lead: { read, company, contacts, outreach, commute, peeked, busy:{}, err:{} }
     compose: {},    // per lead: { kind, to, subject, body, tips }
     base: null, baseDraft: null, baseDirty: false,
@@ -20,7 +19,6 @@
   const pad = (n) => ("0" + n).slice(-2);
   const ymd = (d) => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
   const today = () => ymd(new Date());
-  const addDays = (s, n) => { const d = s ? new Date(s + "T12:00:00") : new Date(); d.setDate(d.getDate() + n); return ymd(d); };
   function daysAgo(s) {
     if (!/^\d{4}-\d{2}-\d{2}/.test(s || "")) return null;
     return Math.round((new Date(today() + "T12:00:00") - new Date(s.slice(0, 10) + "T12:00:00")) / 86400000);
@@ -34,7 +32,6 @@
   const isNew = (l) => { const n = daysAgo(l.dateFound); return n !== null && n <= 1; };
   const safeUrl = (u) => (/^https?:\/\//i.test(String(u || "").trim()) ? String(u).trim() : "");
   const fitCls = (f) => "fit-" + (/strong/i.test(f) ? "strongest" : /train/i.test(f) ? "training" : /stretch/i.test(f) ? "stretch" : "ops");
-  const stCls = (s) => "st-" + (/applied/i.test(s) ? "applied" : /interview/i.test(s) ? "interviewing" : /pass/i.test(s) ? "pass" : "check");
   const lead = (id) => S.leads.find((l) => l.id === id);
   const J = (id) => (S.job[id] = S.job[id] || { busy: {}, err: {} });
 
@@ -79,6 +76,7 @@
   async function call(action, data) {
     const r = await AK.call(action, data);
     if (r && r.aiLeft !== undefined && r.aiLeft !== null) S.aiLeft = r.aiLeft;
+    if (r && r.apolloLeft !== undefined && r.apolloLeft !== null) S.apolloLeft = r.apolloLeft;
     if (r && !r.ok && (r.code === "passcode" || r.code === "locked")) { AK.pass.set(""); showGate(r.error); }
     return r || { ok: false, error: "No answer from the server." };
   }
@@ -117,6 +115,7 @@
     }
     S.leads = (r.leads || []).filter((l) => l && l.id);
     S.verify = !!r.verify;
+    S.apollo = !!r.apollo;
     $("#gate").classList.add("hide"); $("#app").classList.remove("hide");
     route();
     return true;
@@ -156,103 +155,58 @@
   window.addEventListener("beforeunload", (e) => { if (dirty()) { e.preventDefault(); e.returnValue = ""; } });
 
   /* ================= JOBS: dashboard + list ================= */
-  function followUps() {
-    const out = [];
-    S.leads.forEach((l) => {
-      if (l.status === "Pass") return;
-      const fu = daysAgo(l.followUp);
-      if (fu !== null && fu >= 0) out.push({ l, due: true, why: fu === 0 ? "Follow-up due today" : "Follow-up was due " + nice(l.followUp) });
-      else if (fu !== null && fu >= -7) out.push({ l, due: false, why: "Follow up " + nice(l.followUp) });
-      else if (l.status === "Applied" && fu === null) {
-        const last = [l.applied, (l.updated || "").slice(0, 10)].filter(Boolean).sort().pop();
-        const n = daysAgo(last);
-        if (n !== null && n >= 7) out.push({ l, due: true, why: "Applied " + n + " days ago, no update" });
-      }
-    });
-    return out.sort((a, b) => (b.due - a.due));
-  }
-
-  function paySvg(list) {
-    const rows = list.map((l) => ({ l, p: parsePay(l.pay) })).filter((x) => x.p).sort((a, b) => b.p.hi - a.p.hi || b.p.lo - a.p.lo);
-    if (!rows.length) return '<p class="mut sm">No pay listed yet.</p>';
-    const lo = Math.floor(Math.min.apply(null, rows.map((x) => x.p.lo)) / 10000) * 10000;
-    const hi = Math.ceil(Math.max.apply(null, rows.map((x) => x.p.hi)) / 10000) * 10000;
-    const W = 360, L = 6, R = 6, top = 6, rowH = 10, H = top + rows.length * rowH + 22;
-    const x = (v) => L + ((v - lo) / Math.max(hi - lo, 1)) * (W - L - R);
-    let g = "";
-    if (100000 > lo && 100000 < hi) g += '<line x1="' + x(100000) + '" x2="' + x(100000) + '" y1="0" y2="' + (H - 18) + '" stroke="#5F8D8B" stroke-dasharray="3 3"/><text x="' + (x(100000) + 4) + '" y="' + (H - 20) + '" font-size="10" fill="#5F8D8B">$100K goal</text>';
-    rows.forEach((r, i) => {
-      const y = top + i * rowH + 4, meets = r.p.hi >= 100000;
-      g += '<line x1="' + x(r.p.lo) + '" x2="' + Math.max(x(r.p.hi), x(r.p.lo) + 3) + '" y1="' + y + '" y2="' + y + '" stroke="' + (meets ? "#12343F" : "#12343f55") + '" stroke-width="6" stroke-linecap="round"><title>' + esc(r.l.role + " · " + r.l.pay) + "</title></line>";
-    });
-    g += '<text x="' + L + '" y="' + (H - 4) + '" font-size="11" fill="#5E6F79">' + k(lo) + '</text><text x="' + (W - R) + '" y="' + (H - 4) + '" font-size="11" fill="#5E6F79" text-anchor="end">' + k(hi) + "</text>";
-    const reach = rows.filter((r) => r.p.hi >= 100000).length, none = list.length - rows.length;
-    return '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Pay ranges">' + g + '</svg><p class="mut sm" style="margin:4px 0 0">Listed pay runs ' + k(rows[rows.length - 1].p.lo) +
-      "–" + k(rows[0].p.hi) + ". " + reach + " of " + rows.length + " with pay can reach $100K" + (none ? ", " + none + " don't list pay." : ".") + "</p>";
-  }
-
   function viewJobs() {
-    const L = S.leads;
-    const wk = L.filter((l) => { const n = daysAgo(l.dateFound); return n !== null && n < 7; }).length;
-    const by = (k2, v) => L.filter((l) => l[k2] === v).length;
-    const fu = followUps();
-    let h = '<section class="card"><div class="kick">Your search</div>';
-    h += '<div class="stats" style="margin-top:10px">' +
-      '<div class="stat"><b>' + L.length + "</b><span>Leads</span></div>" +
-      '<div class="stat"><b>' + wk + "</b><span>New this week</span></div>" +
-      '<div class="stat"><b>' + by("status", "Applied") + "</b><span>Applied</span></div>" +
-      '<div class="stat"><b>' + by("status", "Interviewing") + "</b><span>Interviewing</span></div></div>";
-    h += '<div class="pipe">' + ["To check", "Applied", "Interviewing"].map((s, i) =>
-      (i ? "<i>→</i>" : "") + '<button data-status="' + s + '" class="' + (S.f.status === s ? "on" : "") + '"><b>' + by("status", s) + "</b><span>" + s + "</span></button>").join("") +
-      '<button data-status="Pass" class="' + (S.f.status === "Pass" ? "on" : "") + '" style="flex:.6"><b>' + by("status", "Pass") + "</b><span>Pass</span></button></div>";
-    h += '<div class="fits">' + FITS.map((f) => '<button class="pill ' + fitCls(f) + (S.f.fit === f ? " on" : "") + '" data-fit="' + f + '">' + f + " · " + by("fit", f) + "</button>").join("") + "</div>";
-    h += '<div class="pay">' + paySvg(L) + "</div></section>";
-
-    h += '<section class="fu"><div class="row" style="margin:16px 2px 8px"><h2 style="font-size:20px">This week</h2></div>';
-    h += fu.length ? '<div class="strip">' + fu.map((x) => '<a class="it' + (x.due ? " due" : "") + '" href="#job/' + encodeURIComponent(x.l.id) + '" style="text-decoration:none;color:inherit"><span class="sm ' + (x.due ? "" : "mut") + '" style="color:' + (x.due ? "var(--bad)" : "") + '">' + esc(x.why) + "</span><b>" + esc(x.l.role) + '</b><span class="sm mut">' + esc(x.l.company) + "</span></a>").join("") + "</div>"
-      : '<div class="card sm mut" style="padding:12px 16px">Nothing to follow up on this week. Applied jobs show up here after 7 days without news, and so do follow-up dates you set.</div>';
-    h += "</section>";
-
-    h += '<div class="bar"><input type="search" id="q" placeholder="Search role, company, notes" value="' + esc(S.f.q) + '" aria-label="Search">' +
-      '<select id="sort" aria-label="Sort"><option value="date">Newest first</option><option value="pay">Highest pay</option><option value="fit">Best fit</option></select>' +
-      '<button class="chip' + (S.f.newOnly ? " on" : "") + '" id="fNew">New</button><button class="chip' + (S.f.starred ? " on" : "") + '" id="fStar">★ Starred</button>' +
-      '<button class="chip" id="fClear">Clear</button></div><div id="filterNote" class="mut sm" style="margin:-4px 2px 10px"></div><div class="list" id="list"></div>';
+    const nLow = S.leads.filter((l) => l.list === "low").length;
+    const L = inList();
+    const wk = L.filter(isNew).length;
+    const paid = L.map((l) => parsePay(l.pay)).filter(Boolean);
+    const range = paid.length ? k(Math.min.apply(null, paid.map((p) => p.lo))) + "–" + k(Math.max.apply(null, paid.map((p) => p.hi))) : "";
+    let h = '<div class="lists" role="tablist">' + [["main", "Main list", S.leads.length - nLow], ["low", "Under $90K", nLow]].map(([v, t, n]) =>
+      '<button role="tab" aria-selected="' + (S.f.list === v) + '" data-list="' + v + '">' + t + " <span>" + n + "</span></button>").join("") + "</div>";
+    h += '<p class="sum"><b>' + L.length + " jobs</b>" + (wk ? " · " + wk + " new since yesterday" : "") + (range ? " · pay " + range : "") + "</p>";
+    h += '<div class="bar"><input type="search" id="q" placeholder="Search jobs" value="' + esc(S.f.q) + '" aria-label="Search">' +
+      '<select id="fFit" aria-label="Fit"><option value="">Any fit</option>' + FITS.map((f) => '<option value="' + f + '">' + f + "</option>").join("") + "</select>" +
+      '<select id="sort" aria-label="Sort"><option value="date">Newest</option><option value="pay">Highest pay</option><option value="fit">Best fit</option></select>' +
+      (wk ? '<button class="chip' + (S.f.newOnly ? " on" : "") + '" id="fNew" aria-pressed="' + !!S.f.newOnly + '">New only</button>' : "") + "</div>" +
+      '<div id="filterNote" class="mut sm" style="margin:-4px 2px 10px"></div><div class="list" id="list"></div>';
     $("#view").innerHTML = h;
-    $("#sort").value = S.f.sort;
-    $$(".pipe button").forEach((b) => (b.onclick = () => { S.f.status = S.f.status === b.dataset.status ? "" : b.dataset.status; viewJobs(); }));
-    $$(".fits button").forEach((b) => (b.onclick = () => { S.f.fit = S.f.fit === b.dataset.fit ? "" : b.dataset.fit; viewJobs(); }));
+    $("#sort").value = S.f.sort; $("#fFit").value = S.f.fit;
+    $$(".lists button").forEach((b) => (b.onclick = () => { S.f.list = b.dataset.list; S.f.newOnly = false; viewJobs(); }));
+    $("#fFit").onchange = (e) => { S.f.fit = e.target.value; drawList(); };
     $("#q").oninput = (e) => { S.f.q = e.target.value; drawList(); };
     $("#sort").onchange = (e) => { S.f.sort = e.target.value; drawList(); };
-    $("#fNew").onclick = () => { S.f.newOnly = !S.f.newOnly; viewJobs(); };
-    $("#fStar").onclick = () => { S.f.starred = !S.f.starred; viewJobs(); };
-    $("#fClear").onclick = () => { S.f = { fit: "", status: "", newOnly: false, starred: false, q: "", sort: S.f.sort }; viewJobs(); };
+    const nb = $("#fNew"); if (nb) nb.onclick = () => { S.f.newOnly = !S.f.newOnly; viewJobs(); };
     drawList();
   }
 
+  const inList = () => S.leads.filter((l) => (l.list === "low" ? "low" : "main") === S.f.list);
   function drawList() {
     const f = S.f, q = f.q.trim().toLowerCase();
-    let L = S.leads.filter((l) => (!f.fit || l.fit === f.fit) && (!f.status || l.status === f.status) && (!f.newOnly || isNew(l)) && (!f.starred || l.starred) &&
+    const all = inList();
+    let L = all.filter((l) => (!f.fit || l.fit === f.fit) && (!f.newOnly || isNew(l)) &&
       (!q || [l.role, l.company, l.location, l.what, l.how, l.notes, l.privateNotes, l.pay].join(" ").toLowerCase().indexOf(q) >= 0));
     const fitRank = (l) => { const i = FITS.indexOf(l.fit); return i < 0 ? 9 : i; };
     const date = (l) => l.dateFound || "";
     if (f.sort === "pay") L.sort((a, b) => ((parsePay(b.pay) || { hi: -1 }).hi - (parsePay(a.pay) || { hi: -1 }).hi) || date(b).localeCompare(date(a)));
     else if (f.sort === "fit") L.sort((a, b) => fitRank(a) - fitRank(b) || date(b).localeCompare(date(a)));
     else L.sort((a, b) => date(b).localeCompare(date(a)) || fitRank(a) - fitRank(b) || a.row - b.row);
-    const active = [f.fit, f.status, f.newOnly && "New", f.starred && "Starred", q && '"' + f.q.trim() + '"'].filter(Boolean);
-    $("#filterNote").textContent = active.length ? "Showing " + L.length + " of " + S.leads.length + ": " + active.join(", ") : "";
-    $("#list").innerHTML = !S.leads.length ? '<div class="card empty" style="grid-column:1/-1">No leads yet. The nightly search adds new ones around 5:46 PM.</div>'
+    const active = [f.fit, f.newOnly && "New", q && '"' + f.q.trim() + '"'].filter(Boolean);
+    $("#filterNote").innerHTML = active.length ? "Showing " + L.length + " of " + all.length + ": " + esc(active.join(", ")) + ' · <button class="link" id="fClear">Show all</button>' : "";
+    const fc = $("#fClear"); if (fc) fc.onclick = () => { S.f = { fit: "", newOnly: false, q: "", sort: S.f.sort, list: S.f.list }; viewJobs(); };
+    $("#list").innerHTML = !all.length ? '<div class="card empty" style="grid-column:1/-1">' + (S.f.list === "low" ? "Nothing here yet. The nightly search puts good-fit roles that pay under $90K here, apart from the main list." : "No leads yet. The nightly search adds new ones around 5:46 PM.") + "</div>"
       : !L.length ? '<div class="card empty" style="grid-column:1/-1">Nothing matches those filters. <button class="link" id="clr2">Clear filters</button></div>'
       : L.map(card).join("");
-    const c2 = $("#clr2"); if (c2) c2.onclick = () => $("#fClear").click();
+    const c2 = $("#clr2"); if (c2) c2.onclick = () => { S.f = { fit: "", newOnly: false, q: "", sort: S.f.sort, list: S.f.list }; viewJobs(); };
   }
 
   function card(l) {
+    const what = String(l.what || "").split(/(?<=\.)\s/)[0];
     return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><div class="row" style="gap:6px">' +
-      '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + '</span><span class="pill ' + stCls(l.status) + '">' + esc(l.status || "To check") + "</span>" +
-      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.starred ? '<span class="star" aria-label="Starred">★</span>' : "") + "</div>" +
+      '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div>" +
       "<h3>" + esc(l.role) + '</h3><div class="co">' + esc(l.company) + "</div>" +
-      '<div class="meta"><span>' + esc(l.pay || "Pay not listed") + "</span><span>" + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span>" +
-      (l.followUp ? "<span>Follow up " + esc(nice(l.followUp)) + "</span>" : "") + "</div></a>";
+      '<div class="pay">' + esc(l.pay || "Pay not listed") + "</div>" +
+      '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
+      (what ? '<p class="what">' + esc(what) + "</p>" : "") + "</a>";
   }
 
   /* ================= ONE JOB: its dashboard ================= */
@@ -262,7 +216,6 @@
     const j = J(id);
     let h = '<a class="back" href="#jobs">← All jobs</a>';
     h += '<section class="card hero" id="hero"></section>';
-    h += '<section class="card sec" id="track"></section>';
     h += '<section class="card sec"><h2>The posting</h2><div class="kv">' +
       '<div><div class="blk" style="margin-top:0"><h3>What the role is</h3><p>' + esc(l.what || "No description yet.") + "</p></div></div>" +
       '<div><div class="blk" style="margin-top:0"><h3>How it could work for you</h3><p>' + esc(l.how || "—") + "</p></div></div></div>" +
@@ -274,73 +227,48 @@
     h += '<section class="card sec" id="sec-reach"></section>';
     h += '<section class="card sec" id="sec-resume"></section>';
     $("#view").innerHTML = h;
-    drawHero(id); drawTrack(id); drawRead(id); drawCompany(id); drawCommute(id); drawReach(id); drawResumeCard(id);
+    drawHero(id); drawRead(id); drawCompany(id); drawCommute(id); drawReach(id); drawResumeCard(id);
     if (!j.peeked && !j.busy.peek) {
       j.busy.peek = true; drawRead(id); drawCompany(id); drawReach(id);
       const r = await call("job.peek", { id });
       j.busy.peek = false; j.peeked = r.ok;
-      if (r.ok) { j.read = r.read || null; j.company = r.company || null; j.contacts = r.contacts || null; j.outreach = r.outreach || []; }
+      if (r.ok) { j.read = r.read || null; j.company = r.company || null; j.contacts = r.contacts || null; j.apollo = r.apollo || null; j.outreach = r.outreach || []; if (r.apolloOn !== undefined) S.apollo = !!r.apolloOn; }
       else j.err.peek = r.error;
       if (onJob(id)) { drawHero(id); drawRead(id); drawCompany(id); drawReach(id); }
     }
-    if (!j.commute && !j.busy.commute && !j.err.commute) runCommute(id, false);
+    // Opening a job researches it: whatever is not cached yet runs now.
+    if (j.peeked && !digging(j)) runDig(id);
+  }
+
+  /* Research: every step at once. Each is its own request, so none hits Apps Script's time limit.
+     Apollo goes last because it looks in the companies the contact search identified. */
+  const digging = (j) => !!(j.busy.read || j.busy.company || j.busy.contacts || j.busy.apollo || j.busy.commute);
+  function digMissing(id) {
+    const j = J(id);
+    return { read: !j.read, company: !j.company, contacts: !j.contacts, apollo: S.apollo && !j.apollo, commute: !j.commute };
+  }
+  async function runDig(id) {
+    const j = J(id), m = digMissing(id);
+    if (m.read && !j.err.read) runRead(id, false);
+    if (m.company && !j.err.company) runCompany(id, false);
+    if (m.commute && !j.busy.commute && !j.err.commute) runCommute(id, false);
+    if (m.contacts && !j.err.contacts) await runContacts(id, false);
+    if (S.apollo && !J(id).apollo && !J(id).needDomain && !J(id).err.apollo) runApollo(id, false, "");
+    drawHero(id);
   }
   const onJob = (id) => location.hash === "#job/" + encodeURIComponent(id) && $("#hero");
 
   function drawHero(id) {
     const l = lead(id), j = J(id), el = $("#hero"); if (!el) return;
-    const c = j.commute, rd = j.read, co = j.company;
-    const rating = co && co.ratings && co.ratings[0];
+    const c = j.commute, rd = j.read;
     const fact = (t, v) => '<div class="fact"><small>' + t + "</small><b>" + v + "</b></div>";
-    const missing = ["read", "company"].filter((x) => !j[x]).length;
-    el.innerHTML = '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + '</span><span class="pill ' + stCls(l.status) + '">' + esc(l.status) + "</span>" +
-      (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div><h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + "</div>" +
+    el.innerHTML = '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
+      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div><h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + "</div>" +
       '<div class="facts">' + fact("Pay", esc(l.pay || "Not listed")) + fact("Location", esc(l.location || "—")) +
-      fact("Drive at rush hour", c && c.remote ? "Remote" : c && c.driveAm ? esc(c.driveAm + " min · " + c.miles + " mi") : j.busy.commute ? '<span class="spin"></span>' : "—") +
-      fact("AI fit score", rd ? esc(rd.fit_score + " / 10") : "—") +
-      fact("Employee rating", rating ? esc(rating.rating + " " + rating.site) : "—") + fact("Found", esc(nice(l.dateFound) || "—")) +
-      fact("Applied", esc(l.applied ? nice(l.applied) : "Not yet")) + fact("Follow up", esc(l.followUp ? nice(l.followUp) : "—")) + "</div>" +
-      '<div class="row" style="margin-top:14px">' +
-      (missing ? '<button class="btn a" id="research">' + (j.busy.read || j.busy.company ? '<span class="spin"></span> Researching…' : "Research this job") + "</button>" : "") +
-      (safeUrl(l.link) ? '<a class="btn o" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Posting ↗</a>' : "") +
-      '<button class="btn o" id="star" aria-pressed="' + !!l.starred + '">' + (l.starred ? "★ Starred" : "☆ Star") + "</button></div>" +
-      (missing ? '<p class="mut sm" style="margin:8px 0 0">Research runs the fit read and the company read (' + missing + " AI request" + (missing > 1 ? "s" : "") + "). " + aiNote() + "</p>" : "");
-    const rb = $("#research");
-    if (rb) { rb.disabled = !!(j.busy.read || j.busy.company || j.busy.peek); rb.onclick = () => { if (!j.read) runRead(id, false); if (!j.company) runCompany(id, false); }; }
-    $("#star").onclick = () => save(id, { starred: !l.starred }, "star");
-  }
-
-  async function save(id, fields, what) {
-    const l = lead(id); const before = Object.assign({}, l);
-    Object.assign(l, fields);
-    if (fields.status === "Applied" && !before.applied && fields.applied === undefined) l.applied = today();
-    if (onJob(id)) { drawHero(id); drawTrack(id); }
-    const r = await call("update", { id, fields });
-    if (!r.ok) { Object.assign(l, before); if (onJob(id)) { drawHero(id); drawTrack(id); } toast(r.error || "Could not save."); return false; }
-    Object.assign(l, r.lead || {});
-    if (onJob(id)) { drawHero(id); drawTrack(id); }
-    toast(what === "notes" ? "Notes saved" : what === "star" ? (l.starred ? "Starred" : "Unstarred") : "Saved");
-    return true;
-  }
-
-  function drawTrack(id) {
-    const l = lead(id), el = $("#track"); if (!el) return;
-    const keepNotes = $("#pnotes") && document.activeElement === $("#pnotes") ? $("#pnotes").value : null;
-    el.innerHTML = "<h2>Where you are</h2>" +
-      '<div class="seg" role="group" aria-label="Status">' + STATUSES.map((s) => '<button data-s="' + s + '" class="' + (l.status === s ? "on" : "") + '" aria-pressed="' + (l.status === s) + '">' + s + "</button>").join("") + "</div>" +
-      '<div class="kv" style="margin-top:14px"><div><label class="f" for="dApplied">Date applied</label><input type="date" id="dApplied" value="' + esc(l.applied) + '"></div>' +
-      '<div><label class="f" for="dFollow">Follow-up date</label><div class="row" style="flex-wrap:nowrap"><input type="date" id="dFollow" value="' + esc(l.followUp) + '">' +
-      '<button class="btn o sm" id="fu7" title="One week from today">+1 wk</button></div></div></div>' +
-      '<div style="margin-top:12px"><label class="f" for="pnotes">Private notes (only you see these)</label><textarea id="pnotes" rows="4" placeholder="Who you talked to, what they said, what to ask next">' + esc(keepNotes !== null ? keepNotes : l.privateNotes) + "</textarea>" +
-      '<div class="row" style="margin-top:8px"><button class="btn sm" id="saveNotes">Save notes</button><span class="mut sm" id="notesState"></span></div></div>';
-    $$("#track .seg button").forEach((b) => (b.onclick = () => { if (b.dataset.s !== l.status) save(id, { status: b.dataset.s }); }));
-    $("#dApplied").onchange = (e) => save(id, { applied: e.target.value });
-    $("#dFollow").onchange = (e) => save(id, { followUp: e.target.value });
-    $("#fu7").onclick = () => save(id, { followUp: addDays(today(), 7) });
-    const notes = $("#pnotes");
-    notes.oninput = () => { $("#notesState").textContent = notes.value !== l.privateNotes ? "Not saved yet" : ""; };
-    const saveNotes = () => { if (notes.value !== l.privateNotes) save(id, { privateNotes: notes.value }, "notes"); };
-    $("#saveNotes").onclick = saveNotes; notes.onblur = saveNotes;
+      fact("Drive at rush hour", c && c.remote ? "Remote" : c && c.driveAm ? esc(c.driveAm + " min") : j.busy.commute ? '<span class="spin"></span>' : "—") +
+      fact("Fit score", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? '<span class="spin"></span>' : "—") + "</div>" +
+      (safeUrl(l.link) ? '<div class="row" style="margin-top:14px"><a class="btn o" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a></div>' : "") +
+      (digging(j) || j.busy.peek ? '<p class="mut sm" style="margin:10px 0 0"><span class="spin"></span> Researching this job: the fit read, the company and its reviews, and who is hiring. Sections fill in as they finish.</p>' : "");
   }
 
   /* Shared states for the AI cards. */
@@ -484,7 +412,6 @@
 
   /* ---------- reach out: find the person, write the email ---------- */
   const comp = (id) => (S.compose[id] = S.compose[id] || { kind: "recruiter", to: "", subject: "", body: "", tips: [] });
-  const KINDS = [["recruiter", "First note to a recruiter"], ["hiring_manager", "First note to the hiring manager"], ["referral", "Ask for a chat or referral"], ["follow_up", "Follow up on my application"], ["thank_you", "Thank-you after an interview"]];
 
   async function runContacts(id, refresh) {
     const j = J(id); j.busy.contacts = true; j.err.contacts = ""; drawReach(id);
@@ -494,6 +421,69 @@
     if (onJob(id)) drawReach(id);
   }
 
+  async function runApollo(id, refresh, domain) {
+    const j = J(id); j.busy.apollo = true; j.err.apollo = ""; j.needDomain = false; if (onJob(id)) { drawReach(id); drawHero(id); }
+    const r = await call("apollo.dig", { id, refresh, domain });
+    j.busy.apollo = false;
+    if (r.ok) { j.apollo = r.apollo || null; j.needDomain = !!r.needDomain; } else j.err.apollo = r.error;
+    if (onJob(id)) { drawReach(id); drawHero(id); }
+  }
+  const apolloNote = () => (S.apolloLeft === undefined || S.apolloLeft === null ? "" : '<span class="mut sm">' + S.apolloLeft + " Apollo credits left today</span>");
+
+  function apolloHTML(id) {
+    const j = J(id), a = j.apollo;
+    let h = '<div class="blk" id="apollo"><div class="hd"><h3 style="margin:0">From Apollo</h3>' + (a ? stamp(a.generated) + '<button class="btn x sm" id="apRef">Look again</button>' : "") + "</div>";
+    if (j.busy.apollo) return h + '<p class="mut sm"><span class="spin"></span> Looking up the company and its HR and recruiting people…</p></div>';
+    if (j.err.apollo) return h + errHTML(j.err.apollo, "apRetry") + "</div>";
+    const domainForm = (msg) => '<p class="mut sm">' + msg + '</p><div class="row"><input type="text" id="apDomain" placeholder="company.com" style="max-width:220px" aria-label="Company website">' +
+      '<button class="btn o sm" id="apGo">Look up in Apollo</button></div>';
+    if (!a) return h + (j.needDomain ? domainForm("Apollo needs the company's website. Type it here (for an agency post, the agency's), or run the contact search first.")
+      : '<p class="mut sm">Look up the company and its recruiters and HR people in Apollo. The search is free.</p><div class="row"><button class="btn o sm" id="apGo">Look up in Apollo</button></div>') + "</div>";
+    (a.orgs || []).forEach((o) => {
+      if (o.notFound) { h += '<p class="mut sm">' + esc(o.domain) + ": no company profile in Apollo.</p>"; return; }
+      const bits = [o.employees && Number(o.employees).toLocaleString() + " employees", o.industry, [o.city, o.state].filter(Boolean).join(", "), o.founded && "founded " + o.founded].filter(Boolean);
+      h += '<div class="person"><b>' + esc(o.name || o.domain) + "</b>" + (o.role === "agency" ? ' <span class="tag">Agency</span>' : "") + '<div class="mut sm">' + esc(bits.join(" · ")) + "</div>" +
+        (o.about ? '<div class="sm" style="margin-top:4px">' + esc(o.about) + "</div>" : "") + '<div class="row" style="margin-top:6px">' +
+        (safeUrl(o.website) ? '<a class="btn x sm" href="' + esc(safeUrl(o.website)) + '" target="_blank" rel="noopener">Website ↗</a>' : "") +
+        (safeUrl(o.linkedin) ? '<a class="btn x sm" href="' + esc(safeUrl(o.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") + "</div></div>";
+    });
+    const P = a.people || [];
+    h += P.length ? P.map((p, i) => {
+      const nm = p.revealed ? p.name : [p.first, p.last].filter(Boolean).join(" ");
+      const st = p.revealed ? (p.email ? '<div class="em"><span style="word-break:break-all">' + esc(p.email) + '</span><span class="tag ' + (p.emailStatus === "verified" ? "ok" : "guess") + '">Apollo: ' + esc(p.emailStatus) + "</span></div>" : '<div class="mut sm" style="margin-top:4px">Apollo has no work email for this person.</div>') : "";
+      return '<div class="person"><b>' + esc(nm) + "</b>" + (p.title ? ", " + esc(p.title) : "") + '<div class="mut sm">' + esc(p.org) + (p.role === "agency" ? " (agency)" : "") + (p.city ? " · " + esc(p.city) : "") + "</div>" + st +
+        '<div class="row" style="margin-top:8px">' +
+        (!p.revealed ? '<button class="btn o sm" data-areveal="' + i + '"' + (p.hasEmail ? "" : ' title="Apollo may not have an email for this person"') + ">Get email · 1 credit</button>" : "") +
+        (p.revealed ? '<button class="btn sm" data-awrite="' + i + '">Draft email</button>' : "") +
+        (p.email ? '<button class="btn o sm" data-acopy="' + i + '">Copy email</button>' : "") +
+        (safeUrl(p.linkedin) ? '<a class="btn o sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") + "</div></div>";
+    }).join("") : '<p class="mut sm">Apollo has no recruiting or HR people listed at ' + esc((a.orgs || []).map((o) => o.domain).join(" or ")) + ".</p>";
+    h += '<p class="mut sm" style="margin-top:6px">Last names stay hidden until you get the email. ' + apolloNote() + "</p>";
+    if (!j.needDomain) h += '<details class="sm"><summary class="mut">Wrong company?</summary>' + domainForm("Type the right website and look again.") + "</details>";
+    return h + "</div>";
+  }
+
+  function bindApollo(id) {
+    const j = J(id), c = comp(id), el = $("#apollo"); if (!el) return;
+    const go = $("#apGo"); if (go) go.onclick = () => { const d = $("#apDomain"); runApollo(id, !!(d && d.value.trim()), d ? d.value.trim() : ""); };
+    const rt = $("#apRetry"); if (rt) rt.onclick = () => runApollo(id, false, "");
+    const rf = $("#apRef"); if (rf) rf.onclick = () => runApollo(id, true, "");
+    const P = (j.apollo && j.apollo.people) || [];
+    $$("[data-areveal]", el).forEach((b) => (b.onclick = async () => {
+      const p = P[+b.dataset.areveal];
+      if (!confirm("Get " + p.first + "'s work email from Apollo? It uses 1 Apollo credit.")) return;
+      b.disabled = true; b.innerHTML = '<span class="spin"></span>';
+      const r = await call("apollo.reveal", { id, personId: p.id });
+      if (r.ok) Object.assign(p, r.person); else toast(r.error);
+      if (onJob(id)) drawReach(id);
+    }));
+    $$("[data-awrite]", el).forEach((b) => (b.onclick = () => {
+      const p = P[+b.dataset.awrite];
+      draftFor(id, { name: p.name, title: p.title, org: p.org, email: p.email, recruiter: /recruit|talent/i.test(p.title) || p.role === "agency" });
+    }));
+    $$("[data-acopy]", el).forEach((b) => (b.onclick = () => copy(P[+b.dataset.acopy].email, "Email")));
+  }
+
   function personHTML(p, i) {
     const tag = p.email_status === "listed" ? '<span class="tag ok">Published</span>' : p.email_status === "pattern_guess" ? '<span class="tag guess">Pattern guess: verify</span>' : "";
     const v = p._verify ? '<span class="tag ' + (p._verify === "valid" ? "ok" : "guess") + '">Checked: ' + esc(p._verify) + "</span>" : "";
@@ -501,7 +491,7 @@
       (p.email ? '<div class="em"><span style="word-break:break-all">' + esc(p.email) + "</span>" + tag + v + "</div>" : '<div class="mut sm" style="margin-top:4px">No email found.</div>') +
       (p.why ? '<div class="mut sm" style="margin-top:4px">' + esc(p.why) + "</div>" : "") +
       '<div class="row" style="margin-top:8px">' +
-      '<button class="btn sm" data-write="' + i + '">Write to ' + esc(String(p.name).split(" ")[0]) + "</button>" +
+      '<button class="btn sm" data-write="' + i + '">Draft email</button>' +
       (p.email ? '<button class="btn o sm" data-copyem="' + i + '">Copy email</button>' : "") +
       (p.email && S.verify && !p._verify ? '<button class="btn o sm" data-verify="' + i + '">Verify</button>' : "") +
       (safeUrl(p.linkedin) ? '<a class="btn o sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") +
@@ -521,11 +511,11 @@
     const j = J(id), l = lead(id), el = $("#sec-reach"); if (!el) return;
     const c = comp(id), ct = j.contacts;
     const keepFocus = document.activeElement && document.activeElement.id && el.contains(document.activeElement) ? document.activeElement.id : "";
-    let h = '<div class="hd"><h2>Reach out</h2>' + (ct ? stamp(ct.generated) + '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
+    let h = '<div class="hd"><h2>Who is hiring</h2>' + (ct ? stamp(ct.generated) + '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
     if (j.busy.contacts) h += '<p class="mut sm"><span class="spin"></span> Searching for the recruiter and hiring team. This takes 30–90 seconds.</p><div class="skel" style="width:50%"></div><div class="skel" style="width:70%"></div>';
     else if (j.busy.peek && !ct) h += '<div class="skel" style="width:50%"></div>';
     else if (!ct) {
-      h += j.err.contacts ? errHTML(j.err.contacts, "ctGo") : '<p class="mut">Find who is hiring: the recruiter (the agency recruiter for agency posts), the HR or talent lead, and the hiring manager. It reports published work emails and, where it finds the company\'s email format, a clearly marked guess.</p><div class="row"><button class="btn a" id="ctGo">Find the hiring contact</button>' + aiNote() + "</div>";
+      h += j.err.contacts ? errHTML(j.err.contacts, "ctGo") : '<p class="mut sm">Not searched yet.</p><div class="row"><button class="btn o sm" id="ctGo">Search now</button></div>';
     } else {
       if (ct.is_agency) h += '<div class="note" style="margin-bottom:8px">Agency post' + (ct.agency ? " (" + esc(ct.agency) + ")" : "") + ": the recruiter can tell you which company it is.</div>";
       h += (ct.people || []).length ? ct.people.map(personHTML).join("") : '<p class="mut">No named people found. Try the searches below, or a general inbox.</p>';
@@ -536,30 +526,26 @@
       if (extra.length) h += '<div class="blk"><ul class="clean">' + extra.map((x) => "<li>" + x + "</li>").join("") + "</ul></div>";
       if ((ct.tips || []).filter(Boolean).length) h += '<div class="blk"><h3>Tips</h3><ul class="clean">' + ct.tips.filter(Boolean).map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul></div>";
     }
-    h += '<div class="blk"><h3>Search yourself</h3><div class="row">' + searchLinks(l) + "</div></div>";
+    if (S.apollo) h += apolloHTML(id);
+    h += '<details class="blk"><summary class="mut sm">Search LinkedIn and Google yourself</summary><div class="row" style="margin-top:8px">' + searchLinks(l) + "</div></details>";
 
-    h += '<div class="blk" id="composer"><h3>Write the email</h3>' +
-      '<label class="f" for="cKind">What kind of email</label><select id="cKind">' + KINDS.map(([v, t]) => '<option value="' + v + '"' + (c.kind === v ? " selected" : "") + ">" + t + "</option>").join("") + "</select>" +
-      '<div class="kv" style="margin-top:10px"><div><label class="f" for="cTo">To</label><input type="email" id="cTo" value="' + esc(c.to) + '" placeholder="name@company.com"></div>' +
+    if (c.open) h += '<div class="blk" id="composer"><h3>Draft email' + (c.person && c.person.name ? " to " + esc(c.person.name) : "") + "</h3>" +
+      (j.busy.draft ? '<p class="mut sm"><span class="spin"></span> Drafting…</p>' : "") +
+      (j.err.draft ? '<div class="err" style="margin-bottom:10px">' + esc(j.err.draft) + "</div>" : "") +
+      '<div class="kv"><div><label class="f" for="cTo">To</label><input type="email" id="cTo" value="' + esc(c.to) + '" placeholder="name@company.com"></div>' +
       '<div><label class="f" for="cSub">Subject</label><input type="text" id="cSub" value="' + esc(c.subject) + '"></div></div>' +
-      '<label class="f" for="cBody" style="margin-top:10px">Email</label><textarea id="cBody" rows="10" placeholder="Write it here, or press Draft with AI">' + esc(c.body) + "</textarea>" +
-      ((c.tips || []).length ? '<ul class="clean mut sm">' + c.tips.map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "") +
-      '<div class="row" style="margin-top:10px"><button class="btn a" id="cAi">' + (j.busy.draft ? '<span class="spin"></span> Drafting…' : "Draft with AI") + "</button>" +
-      '<button class="btn" id="cGmail">Open in Gmail</button>' + (AK.config.drafter || AK.mock ? '<button class="btn o" id="cSave">Save to Gmail drafts</button>' : "") +
-      '<button class="btn o" id="cCopy">Copy</button><a class="btn x" id="cMail" href="#">Other mail app</a></div>' +
-      (j.err.draft ? '<div class="err" style="margin-top:10px">' + esc(j.err.draft) + "</div>" : "") +
-      '<p class="mut sm" style="margin-top:8px">Nothing is sent from here. Gmail opens with the email filled in, or it lands in your Drafts for you to review and send.</p></div>';
-
-    const hist = j.outreach || [];
-    if (hist.length) h += '<div class="blk"><h3>Emails you started</h3><ul class="clean sm">' + hist.slice().reverse().map((o) => "<li>" + esc(nice(o.date.slice(0, 10))) + ": " + esc(o.subject || "(no subject)") + (o.to ? " → " + esc(o.to) : "") + ' <span class="mut">(' + esc(o.via) + ")</span></li>").join("") + "</ul></div>";
+      '<label class="f" for="cBody" style="margin-top:10px">Email</label><textarea id="cBody" rows="10">' + esc(c.body) + "</textarea>" +
+      '<div class="row" style="margin-top:10px"><button class="btn" id="cGmail">Open in Gmail</button>' + (AK.config.drafter || AK.mock ? '<button class="btn o" id="cSave">Save to Gmail drafts</button>' : "") +
+      '<button class="btn o" id="cCopy">Copy</button><button class="btn x" id="cAi">Redraft</button></div>' +
+      '<p class="mut sm" style="margin-top:8px">Nothing is sent from here.</p></div>';
     el.innerHTML = h;
 
+    bindApollo(id);
     const go = $("#ctGo"); if (go) go.onclick = () => runContacts(id, false);
     const rf = $("#ctRef"); if (rf) rf.onclick = () => { if (confirm("Search for contacts again? It uses 1 of today's AI requests.")) runContacts(id, true); };
     $$("[data-write]", el).forEach((b) => (b.onclick = () => {
-      const p = ct.people[+b.dataset.write]; c.to = p.email || ""; c.person = { name: p.name, title: p.title, org: p.org };
-      c.kind = /recruit|talent|agency/i.test(p.title + " " + p.org) ? "recruiter" : "hiring_manager";
-      drawReach(id); $("#composer").scrollIntoView({ behavior: "smooth" });
+      const p = ct.people[+b.dataset.write];
+      draftFor(id, { name: p.name, title: p.title, org: p.org, email: p.email, recruiter: /recruit|talent|agency/i.test(p.title + " " + p.org) });
     }));
     $$("[data-copyem]", el).forEach((b) => (b.onclick = () => copy(ct.people[+b.dataset.copyem].email, "Email")));
     $$("[data-verify]", el).forEach((b) => (b.onclick = async () => {
@@ -568,56 +554,44 @@
       if (r.ok) p._verify = r.status; else toast(r.error);
       drawReach(id);
     }));
-    const bind = (sel, key) => { $(sel).oninput = (e) => { c[key] = e.target.value; }; };
-    bind("#cTo", "to"); bind("#cSub", "subject"); bind("#cBody", "body");
-    $("#cKind").onchange = (e) => { c.kind = e.target.value; };
-    $("#cAi").disabled = !!j.busy.draft;
-    $("#cAi").onclick = async () => {
-      if (c.body.trim() && !confirm("Replace what you have written with an AI draft?")) return;
-      j.busy.draft = true; j.err.draft = ""; drawReach(id);
-      const person = c.person && (!c.to || (ct && (ct.people || []).some((p) => p.email === c.to && p.name === c.person.name))) ? c.person : {};
-      const r = await call("ai.outreach", { id, contact: person, kind: c.kind });
-      j.busy.draft = false;
-      if (r.ok) { c.subject = r.subject || c.subject; c.body = r.body || ""; c.tips = r.tips || []; } else j.err.draft = r.error;
-      if (onJob(id)) drawReach(id);
-    };
-    const need = () => { if (!c.subject.trim() && !c.body.trim()) { toast("Write the email first (or press Draft with AI)."); return false; } return true; };
-    $("#cGmail").onclick = () => {
-      if (!need()) return;
-      const u = "https://mail.google.com/mail/?view=cm&fs=1&tf=1" + (c.to ? "&to=" + encodeURIComponent(c.to) : "") + "&su=" + encodeURIComponent(c.subject) + "&body=" + encodeURIComponent(c.body);
-      window.open(u, "_blank", "noopener"); logged(id, "Gmail compose");
-    };
-    $("#cMail").onclick = (e) => {
-      e.preventDefault(); if (!need()) return;
-      location.href = "mailto:" + encodeURIComponent(c.to).replace(/%40/g, "@") + "?subject=" + encodeURIComponent(c.subject) + "&body=" + encodeURIComponent(c.body);
-      logged(id, "mail app");
-    };
-    $("#cCopy").onclick = () => { if (need()) copy((c.subject ? "Subject: " + c.subject + "\n\n" : "") + c.body, "Email"); };
-    const sv = $("#cSave");
-    if (sv) sv.onclick = async () => {
-      if (!need()) return;
-      const w = AK.mock ? null : window.open("", "_blank"); // opened now so the popup is not blocked
-      sv.disabled = true; sv.innerHTML = '<span class="spin"></span> Saving';
-      const r = await call("draft.stash", { to: c.to, subject: c.subject, body: c.body });
-      sv.disabled = false; sv.textContent = "Save to Gmail drafts";
-      if (!r.ok) { if (w) w.close(); toast(r.error); return; }
-      const url = (AK.config.drafter || "") + "?id=" + r.draftId;
-      if (AK.mock) toast("Mock: would open the Gmail drafter");
-      else if (w) w.location.href = url; else location.href = url;
-      logged(id, "Gmail draft");
-    };
+    if (c.open) {
+      const bind = (sel, key) => { $(sel).oninput = (e) => { c[key] = e.target.value; }; };
+      bind("#cTo", "to"); bind("#cSub", "subject"); bind("#cBody", "body");
+      $("#cAi").disabled = !!j.busy.draft;
+      $("#cAi").onclick = () => { if (!c.body.trim() || confirm("Replace this email with a new draft?")) draftFor(id, c.person || {}); };
+      const need = () => { if (!c.subject.trim() && !c.body.trim()) { toast("The email is empty."); return false; } return true; };
+      $("#cGmail").onclick = () => {
+        if (!need()) return;
+        window.open("https://mail.google.com/mail/?view=cm&fs=1&tf=1" + (c.to ? "&to=" + encodeURIComponent(c.to) : "") + "&su=" + encodeURIComponent(c.subject) + "&body=" + encodeURIComponent(c.body), "_blank", "noopener");
+      };
+      $("#cCopy").onclick = () => { if (need()) copy((c.subject ? "Subject: " + c.subject + "\n\n" : "") + c.body, "Email"); };
+      const sv = $("#cSave");
+      if (sv) sv.onclick = async () => {
+        if (!need()) return;
+        const w = AK.mock ? null : window.open("", "_blank"); // opened now so the popup is not blocked
+        sv.disabled = true; sv.innerHTML = '<span class="spin"></span> Saving';
+        const r = await call("draft.stash", { to: c.to, subject: c.subject, body: c.body });
+        sv.disabled = false; sv.textContent = "Save to Gmail drafts";
+        if (!r.ok) { if (w) w.close(); toast(r.error); return; }
+        const url = (AK.config.drafter || "") + "?id=" + r.draftId;
+        if (AK.mock) toast("Mock: would open the Gmail drafter");
+        else if (w) w.location.href = url; else location.href = url;
+      };
+    }
     if (keepFocus && $("#" + keepFocus)) $("#" + keepFocus).focus();
   }
 
-  async function logged(id, via) {
-    const c = comp(id), j = J(id), l = lead(id);
-    const r = await call("outreach.log", { id, to: c.to, subject: c.subject, kind: c.kind, via });
-    if (r.ok) { j.outreach = r.items || j.outreach; if (onJob(id)) drawReach(id); }
-    if (!l.followUp && l.status !== "Pass") {
-      setTimeout(() => {
-        if (onJob(id) && confirm("Set a follow-up reminder for " + nice(addDays(today(), 7)) + "?")) save(id, { followUp: addDays(today(), 7) });
-      }, 600);
-    }
+  /* One tap on a person: open the email box and have the AI write a first note to them. */
+  async function draftFor(id, p) {
+    const c = comp(id), j = J(id);
+    c.open = true; c.to = p.email || c.to || ""; c.person = { name: p.name || "", title: p.title || "", org: p.org || "" };
+    c.kind = p.recruiter === undefined ? c.kind : p.recruiter ? "recruiter" : "hiring_manager";
+    j.busy.draft = true; j.err.draft = ""; drawReach(id);
+    const cm = $("#composer"); if (cm) cm.scrollIntoView({ behavior: "smooth" });
+    const r = await call("ai.outreach", { id, contact: c.person, kind: c.kind });
+    j.busy.draft = false;
+    if (r.ok) { c.subject = r.subject || c.subject; c.body = r.body || ""; } else j.err.draft = r.error;
+    if (onJob(id)) drawReach(id);
   }
 
   function drawResumeCard(id) {
