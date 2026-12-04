@@ -214,20 +214,18 @@
     const l = lead(id);
     if (!l) { $("#view").innerHTML = '<a class="back" href="#jobs">← All jobs</a><div class="card empty">This job is not in your list anymore. It may have been removed from the Sheet.</div>'; return; }
     const j = J(id);
+    const what = [l.what, l.how].filter(Boolean).join(" ").split(/(?<=[.!?])\s+/).filter((x) => x.trim());
     let h = '<a class="back" href="#jobs">← All jobs</a>';
     h += '<section class="card hero" id="hero"></section>';
-    h += '<section class="card sec"><h2>The posting</h2><div class="kv">' +
-      '<div><div class="blk" style="margin-top:0"><h3>What the role is</h3><p>' + esc(l.what || "No description yet.") + "</p></div></div>" +
-      '<div><div class="blk" style="margin-top:0"><h3>How it could work for you</h3><p>' + esc(l.how || "—") + "</p></div></div></div>" +
-      (l.notes ? '<div class="blk"><h3>Notes from the nightly search</h3><p>' + esc(l.notes) + "</p></div>" : "") +
-      (safeUrl(l.link) ? '<p style="margin-top:12px"><a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a></p>' : '<p class="mut sm">No posting link in the Sheet.</p>') + "</section>";
+    h += '<section class="card sec" id="sec-reach"></section>';
     h += '<section class="card sec" id="sec-read"></section>';
     h += '<section class="card sec" id="sec-company"></section>';
-    h += '<section class="card sec" id="sec-commute"></section>';
-    h += '<section class="card sec" id="sec-reach"></section>';
-    h += '<section class="card sec" id="sec-resume"></section>';
+    h += '<section class="card sec"><h2>The role</h2>' + (what.length ? bul(what, 4) : '<p class="mut sm">No description in the Sheet.</p>') +
+      (what.length > 4 || l.notes ? pop("More about the role", (what.length > 4 ? bul(what.slice(4)) : "") + (l.notes ? '<p class="sm">' + esc(l.notes) + "</p>" : "")) : "") +
+      '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
+      '<a class="btn o sm" href="#resume/' + encodeURIComponent(id) + '">' + (S.tailIndex[id] ? "Open my tailored resume" : "Tailor my resume for this job") + "</a></div></section>";
     $("#view").innerHTML = h;
-    drawHero(id); drawRead(id); drawCompany(id); drawCommute(id); drawReach(id); drawResumeCard(id);
+    drawHero(id); drawRead(id); drawCompany(id); drawReach(id);
     if (!j.peeked && !j.busy.peek) {
       j.busy.peek = true; drawRead(id); drawCompany(id); drawReach(id);
       const r = await call("job.peek", { id });
@@ -239,6 +237,12 @@
     // Opening a job researches it: whatever is not cached yet runs now.
     if (j.peeked && !digging(j)) runDig(id);
   }
+
+  /* Short, scannable pieces: the first sentence of each point, a bullet list, a fold-out. */
+  const brief = (x, n) => { x = String(x || "").trim(); const f = x.split(/(?<=[.!?])\s+/)[0] || x; n = n || 150; return f.length > n ? f.slice(0, n).replace(/\s+\S*$/, "") + "…" : f; };
+  const bul = (arr, n) => '<ul class="bul">' + (arr || []).filter(Boolean).slice(0, n || 99).map((x) => "<li>" + esc(brief(x)) + "</li>").join("") + "</ul>";
+  const pop = (title, inner) => '<details class="pop"><summary>' + title + "</summary><div>" + inner + "</div></details>";
+  const real = (v) => v && !/^not found|^unknown|^n\/a/i.test(String(v).trim());
 
   /* Research: every step at once. Each is its own request, so none hits Apps Script's time limit.
      Apollo goes last because it looks in the companies the contact search identified. */
@@ -253,7 +257,7 @@
     if (m.company && !j.err.company) runCompany(id, false);
     if (m.commute && !j.busy.commute && !j.err.commute) runCommute(id, false);
     if (m.contacts && !j.err.contacts) await runContacts(id, false);
-    if (S.apollo && !J(id).apollo && !J(id).needDomain && !J(id).err.apollo) runApollo(id, false, "");
+    if (S.apollo && !J(id).apollo && !J(id).err.apollo && !J(id).busy.apollo) runApollo(id, false, "");
     drawHero(id);
   }
   const onJob = (id) => location.hash === "#job/" + encodeURIComponent(id) && $("#hero");
@@ -262,13 +266,26 @@
     const l = lead(id), j = J(id), el = $("#hero"); if (!el) return;
     const c = j.commute, rd = j.read;
     const fact = (t, v) => '<div class="fact"><small>' + t + "</small><b>" + v + "</b></div>";
-    el.innerHTML = '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
-      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div><h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + "</div>" +
-      '<div class="facts">' + fact("Pay", esc(l.pay || "Not listed")) + fact("Location", esc(l.location || "—")) +
-      fact("Drive at rush hour", c && c.remote ? "Remote" : c && c.driveAm ? esc(c.driveAm + " min") : j.busy.commute ? '<span class="spin"></span>' : "—") +
-      fact("Fit score", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? '<span class="spin"></span>' : "—") + "</div>" +
-      (safeUrl(l.link) ? '<div class="row" style="margin-top:14px"><a class="btn o" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a></div>' : "") +
-      (digging(j) || j.busy.peek ? '<p class="mut sm" style="margin:10px 0 0"><span class="spin"></span> Researching this job: the fit read, the company and its reviews, and who is hiring. Sections fill in as they finish.</p>' : "");
+    const spin = '<span class="spin"></span>';
+    const drive = c && c.remote ? "Remote" : c && c.driveAm ? esc(c.driveAm + " min") : j.busy.commute ? spin : "—";
+    const tone = c && c.driveAm ? (c.driveAm <= 30 ? "ok" : c.driveAm <= 50 ? "warn" : "bad") : "";
+    const sub = c && !c.remote && c.driveAm ? [c.miles && c.miles + " mi", c.drivePm && c.drivePm + " min home", c.route].filter(Boolean).join(" · ") : "";
+    const map = c && c.map ? '<img class="map" src="' + c.map + '" alt="Map of the drive to ' + esc(c.destLabel || l.company) + '">'
+      : j.busy.commute ? '<div class="map mapph">' + spin + "</div>" : "";
+    el.innerHTML = '<div class="herogrid' + (map ? "" : " nomap") + '"><div>' +
+      '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
+      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div>" +
+      "<h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + (l.location ? ' <span class="mut">· ' + esc(l.location) + "</span>" : "") + "</div>" +
+      '<div class="facts f3">' + fact("Pay", esc(l.pay || "Not listed")) +
+      fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
+      fact("Drive", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
+      (sub ? '<p class="mut sm" style="margin:8px 0 0">' + esc(sub) + "</p>" : "") +
+      (j.err.commute && !c ? '<p class="mut sm" style="margin:8px 0 0">Could not map the drive. <button class="lnk" id="cmRetry">Try again</button></p>' : "") +
+      '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
+      (c && safeUrl(c.directions) ? '<a class="btn x sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Directions ↗</a>' : "") + "</div>" +
+      "</div>" + (map ? "<div>" + map + "</div>" : "") + "</div>" +
+      (digging(j) || j.busy.peek ? '<p class="mut sm" style="margin:12px 0 0">' + spin + " Researching: fit, company, and who to contact…</p>" : "");
+    const rt = $("#cmRetry"); if (rt) rt.onclick = () => runCommute(id, true);
   }
 
   /* Shared states for the AI cards. */
@@ -289,36 +306,36 @@
 
   function drawRead(id) {
     const j = J(id), el = $("#sec-read"); if (!el) return;
-    if (j.busy.read) { el.innerHTML = loadingHTML("AI read", "Reading the posting against your resume. This takes 20–60 seconds."); return; }
-    if (j.busy.peek && !j.read) { el.innerHTML = loadingHTML("AI read", "Checking for an earlier read…"); return; }
+    if (j.busy.read) { el.innerHTML = loadingHTML("Quick read", "Reading the posting against your resume…"); return; }
+    if (j.busy.peek && !j.read) { el.innerHTML = loadingHTML("Quick read", "Checking for an earlier read…"); return; }
     const r = j.read;
     if (!r) {
-      el.innerHTML = "<h2>AI read</h2>" + (j.err.read ? errHTML(j.err.read, "readRetry") :
-        '<p class="mut">A straight read on this job: fit score, what to lead with, gaps and how to handle them, interview questions, and whether to apply now.</p><div class="row"><button class="btn a" id="readGo">Get the AI read</button>' + aiNote() + "</div>");
-      const b = $("#readGo") || $("#readRetry"); if (b) b.onclick = () => runRead(id, false);
+      el.innerHTML = "<h2>Quick read</h2>" + (j.err.read ? errHTML(j.err.read, "readRetry") : '<p class="mut sm">Not read yet.</p><button class="btn o sm" id="readRetry">Read it now</button>');
+      const b = $("#readRetry"); if (b) b.onclick = () => runRead(id, false);
       return;
     }
     const n = Number(r.fit_score) || 0;
     const cls = n >= 8 ? "hi" : n >= 6 ? "" : n >= 4 ? "lo" : "vlo";
     const cav = (r.caveats || []).slice();
-    if (r.fetched === false && !cav.some((c) => /fetch|read|post/i.test(c))) cav.unshift("The posting page could not be read, so this is based on the details in your Sheet.");
     const ns = r.next_steps || {};
-    let h = '<div class="hd"><h2>AI read</h2>' + stamp(r.generated) + '<button class="btn x sm" id="readRef">Refresh</button></div>';
-    if (cav.length) h += '<div class="note" style="margin-bottom:12px">' + cav.map(esc).join("<br>") + "</div>";
-    h += '<div class="score"><div class="n ' + cls + '">' + esc(n || "?") + '</div><div><div class="kick">Fit score out of 10</div><b style="font-weight:500;color:var(--ink)">' + esc(r.verdict) + "</b></div></div>";
-    if ((r.lead_with || []).length) h += '<div class="blk"><h3>Lead with</h3><ul class="clean">' + r.lead_with.map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul></div>";
-    if ((r.gaps || []).length) h += '<div class="blk"><h3>Gaps and how to handle them</h3>' + r.gaps.map((g) => '<div class="qa"><b>' + esc(g.gap) + "</b><br>" + esc(g.how_to_address) + "</div>").join("") + "</div>";
-    if ((r.resume_tweaks || []).length) h += '<div class="blk"><h3>Resume tweaks for this job</h3><ul class="clean">' + r.resume_tweaks.map((x) => "<li>" + esc(x) + "</li>").join("") +
-      '</ul><p style="margin-top:8px"><a class="btn o sm" href="#resume/' + encodeURIComponent(id) + '">Tailor my resume for this job →</a></p></div>';
-    if (r.outreach_angle) h += '<div class="blk"><h3>Cover letter or outreach angle</h3><p>' + esc(r.outreach_angle) + '</p><div class="row"><button class="btn o sm" id="angleCopy">Copy</button><button class="btn o sm" id="angleUse">Use in an email</button></div></div>';
-    if ((r.interview_questions || []).length) h += '<div class="blk"><h3>Likely interview questions</h3>' + r.interview_questions.map((q) => '<div class="qa"><b>' + esc(q.question) + '</b><br><span class="mut">Your story:</span> ' + esc(q.story) + "</div>").join("") + "</div>";
-    h += '<div class="blk"><h3>Next steps</h3><p><span class="pill ' + (/skip/i.test(ns.decision) ? "st-pass" : /now/i.test(ns.decision) ? "st-interviewing" : "st-applied") + '">' + esc(ns.decision || "—") + "</span> " + esc(ns.why || "") + "</p>" +
-      (ns.posting_check ? "<p><b style=\"font-weight:500\">Is it still open?</b> " + esc(ns.posting_check) + "</p>" : "") +
-      (ns.who_to_contact ? "<p><b style=\"font-weight:500\">Who to contact:</b> " + esc(ns.who_to_contact) + "</p>" : "") + "</div>";
+    const gaps = r.gaps || [];
+    let h = '<div class="hd"><h2>Quick read</h2>' + stamp(r.generated) + '<button class="btn x sm" id="readRef">Refresh</button></div>';
+    h += '<div class="score"><div class="n ' + cls + '">' + esc(n || "?") + '</div><b style="font-weight:500;color:var(--ink)">' + esc(brief(r.verdict, 160)) + "</b></div>";
+    if (r.fetched === false || cav.length) h += '<div class="caveat">⚠ ' + esc(r.fetched === false ? "Couldn't open the posting, so this is based on the Sheet's details." : brief(cav[0], 120)) +
+      (cav.length > (r.fetched === false ? 0 : 1) ? ' <details class="inl"><summary>more</summary>' + bul(cav) + "</details>" : "") + "</div>";
+    h += '<div class="kv" style="margin-top:12px"><div><h3 class="lbl ok">Why you fit</h3>' + bul(r.lead_with, 3) + "</div>" +
+      '<div><h3 class="lbl warn">Watch out for</h3>' + (gaps.length ? bul(gaps.map((g) => g.gap), 3) : '<p class="mut sm">Nothing major.</p>') + "</div></div>";
+    if (ns.decision) h += '<p class="next"><span class="pill ' + (/skip/i.test(ns.decision) ? "st-pass" : /now/i.test(ns.decision) ? "st-interviewing" : "st-applied") + '">' + esc(ns.decision) + "</span> " + esc(brief(ns.why, 140)) + "</p>";
+    let more = "";
+    if ((r.interview_questions || []).length) more += pop("Likely interview questions (" + r.interview_questions.length + ")", r.interview_questions.map((q) => '<div class="qa"><b>' + esc(q.question) + '</b><br><span class="mut sm">Your story:</span> <span class="sm">' + esc(brief(q.story, 220)) + "</span></div>").join(""));
+    if (gaps.length) more += pop("How to handle the gaps", gaps.map((g) => '<div class="qa"><b>' + esc(brief(g.gap)) + '</b><br><span class="sm">' + esc(brief(g.how_to_address, 220)) + "</span></div>").join(""));
+    if ((r.resume_tweaks || []).length) more += pop("Resume tweaks", bul(r.resume_tweaks) + '<a class="btn o sm" href="#resume/' + encodeURIComponent(id) + '">Tailor my resume →</a>');
+    if (r.outreach_angle) more += pop("Cover letter angle", '<p class="sm">' + esc(r.outreach_angle) + '</p><div class="row"><button class="btn o sm" id="angleCopy">Copy</button></div>');
+    if (ns.posting_check || ns.who_to_contact) more += pop("Next steps", bul([ns.posting_check, ns.who_to_contact]));
+    if (more) h += '<div class="pops">' + more + "</div>";
     el.innerHTML = h;
-    $("#readRef").onclick = () => { if (confirm("Get a fresh AI read? It uses 1 of today's AI requests.")) runRead(id, true); };
+    $("#readRef").onclick = () => { if (confirm("Get a fresh read? It uses 1 of today's AI requests.")) runRead(id, true); };
     const ac = $("#angleCopy"); if (ac) ac.onclick = () => copy(r.outreach_angle, "Angle");
-    const au = $("#angleUse"); if (au) au.onclick = () => { const c = comp(id); c.body = r.outreach_angle; drawReach(id); $("#sec-reach").scrollIntoView({ behavior: "smooth" }); };
   }
 
   /* ---------- company read ---------- */
@@ -346,34 +363,36 @@
 
   function drawCompany(id) {
     const j = J(id), l = lead(id), el = $("#sec-company"); if (!el) return;
-    if (j.busy.company) { el.innerHTML = loadingHTML("The company", "Searching the web: news, employee reviews, red flags. This takes 30–90 seconds."); return; }
+    if (j.busy.company) { el.innerHTML = loadingHTML("The company", "Searching news and employee reviews…"); return; }
     if (j.busy.peek && !j.company) { el.innerHTML = loadingHTML("The company", "Checking for an earlier read…"); return; }
     const c = j.company;
+    const org = ((j.apollo && j.apollo.orgs) || []).filter((o) => !o.notFound && o.role !== "agency")[0];
     if (!c) {
-      el.innerHTML = "<h2>The company</h2>" + (j.err.company ? errHTML(j.err.company, "coRetry") :
-        '<p class="mut">What the company is, recent news, what employees say on Glassdoor, Indeed and Reddit, any red flags, and questions worth asking. Every point links to where it came from.</p><div class="row"><button class="btn a" id="coGo">Research the company</button>' + aiNote() + "</div>") +
-        '<div class="blk"><h3>Look it up yourself</h3><div class="row">' + reviewLinks(l) + "</div></div>";
-      const b = $("#coGo") || $("#coRetry"); if (b) b.onclick = () => runCompany(id, false);
+      el.innerHTML = "<h2>The company</h2>" + (j.err.company ? errHTML(j.err.company, "coRetry") : '<p class="mut sm">Not researched yet.</p><button class="btn o sm" id="coRetry">Research it now</button>') +
+        pop("Read reviews yourself", '<div class="row">' + reviewLinks(l) + "</div>");
+      const b = $("#coRetry"); if (b) b.onclick = () => runCompany(id, false);
       return;
     }
     const th = c.employee_themes || {};
-    let h = '<div class="hd"><h2>' + esc(c.company || "The company") + "</h2>" + stamp(c.generated) + '<button class="btn x sm" id="coRef">Refresh</button></div>';
-    if (c.bottom_line) h += '<p style="font-weight:400;color:var(--ink)">' + esc(c.bottom_line) + "</p>";
-    if (c.is_agency_post || c.agency_note) h += '<div class="note" style="margin-bottom:10px">' + esc(c.agency_note || "This is an agency posting; the employer is not named. Ask the recruiter which company it is.") + "</div>";
-    if (c.overview) h += "<p>" + esc(c.overview) + "</p>";
-    const facts = [["Size", c.size], ["Locations", c.locations], ["Ownership", c.ownership], ["Likely office", c.likely_office && c.likely_office.address ? c.likely_office.address + " (" + c.likely_office.confidence + " confidence)" : ""]].filter((x) => x[1]);
-    if (facts.length) h += '<div class="facts">' + facts.map(([t, v]) => '<div class="fact"><small>' + t + "</small><b>" + esc(v) + "</b></div>").join("") + "</div>";
-    h += '<div class="blk"><h3>What employees say</h3>' + ((c.ratings || []).length ? '<div class="row">' + c.ratings.map((r) => '<span class="pill">' + esc(r.site) + ": " + esc(r.rating) + (r.reviews ? " · " + esc(r.reviews) : "") + (safeUrl(r.url) ? ' <a href="' + esc(safeUrl(r.url)) + '" target="_blank" rel="noopener" aria-label="Open">↗</a>' : "") + "</span>").join("") + "</div>" : '<p class="mut sm">No ratings found in the search.</p>');
-    if ((th.pros || []).length || (th.cons || []).length) h += '<div class="kv" style="margin-top:10px"><div><b style="font-weight:500;color:var(--ok)">Good</b><ul class="clean">' + (th.pros || []).map((x) => "<li>" + esc(x) + "</li>").join("") +
-      '</ul></div><div><b style="font-weight:500;color:var(--bad)">Not so good</b><ul class="clean">' + (th.cons || []).map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul></div></div>";
-    h += "</div>";
-    h += '<div class="blk"><h3>Red flags</h3>' + ((c.red_flags || []).length ? c.red_flags.map((f) => '<div class="flag"><b style="font-weight:500">' + esc(f.issue) + "</b> " + esc(f.detail) + " " + ext(f.url, "source") + "</div>").join("") : '<p class="mut sm">None found in what was searched. That is not a guarantee: skim the reviews yourself.</p>') + "</div>";
-    if ((c.news || []).length) h += '<div class="blk"><h3>Recent news</h3><ul class="clean">' + c.news.map((n) => "<li>" + (n.date ? '<span class="mut">' + esc(n.date) + "</span> " : "") + ext(n.url, n.headline) + "</li>").join("") + "</ul></div>";
-    if (c.people_team) h += '<div class="blk"><h3>HR and people team</h3><p>' + esc(c.people_team) + "</p></div>";
-    if ((c.questions_to_ask || []).length) h += '<div class="blk"><h3>Questions worth asking them</h3><ul class="clean">' + c.questions_to_ask.map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul></div>";
-    h += '<div class="blk"><h3>Read more</h3><div class="row">' + reviewLinks(l) + "</div></div>";
-    if ((c.sources || []).length) h += '<details class="blk src"><summary class="mut sm">Sources (' + c.sources.length + ")</summary><ul class=\"clean sm\">" + c.sources.map((s) => "<li>" + ext(s.url, s.title || s.url) + "</li>").join("") + "</ul></details>";
-    h += '<p class="mut sm" style="margin-top:10px">Summaries of public pages found by search. Open the sources before relying on any one point.</p>';
+    const found = (c.sources || []).length > 0;
+    let h = '<div class="hd"><h2>' + esc(real(c.company) ? brief(c.company, 60) : "The company") + "</h2>" + stamp(c.generated) + '<button class="btn x sm" id="coRef">Refresh</button></div>';
+    if (c.is_agency_post || real(c.agency_note) && /agency/i.test(c.agency_note)) h += '<p class="caveat">⚠ ' + esc(brief(c.agency_note || "Agency posting: the employer is not named. Ask the recruiter.", 140)) + "</p>";
+    const line = found && real(c.bottom_line) ? brief(c.bottom_line, 200) : org && org.about ? brief(org.about, 200) : real(c.overview) ? brief(c.overview, 200) : "";
+    if (line) h += '<p style="color:var(--ink);margin:0 0 8px">' + esc(line) + "</p>";
+    const facts = [real(c.size) ? c.size : org && org.employees ? Number(org.employees).toLocaleString() + " employees" : "", org && org.industry, real(c.locations) ? c.locations : org && [org.city, org.state].filter(Boolean).join(", "), real(c.ownership) && c.ownership]
+      .filter(Boolean).map((x) => brief(x, 60));
+    if (facts.length) h += '<p class="mut sm" style="margin:0 0 8px">' + esc(facts.join(" · ")) + "</p>";
+    if ((c.ratings || []).length) h += '<div class="row" style="gap:6px;margin-bottom:6px">' + c.ratings.map((r) => '<span class="pill">' + esc(r.site) + ": " + esc(r.rating) + (r.reviews ? " · " + esc(r.reviews) : "") + (safeUrl(r.url) ? ' <a href="' + esc(safeUrl(r.url)) + '" target="_blank" rel="noopener" aria-label="Open">↗</a>' : "") + "</span>").join("") + "</div>";
+    if ((th.pros || []).length || (th.cons || []).length) h += '<div class="kv"><div><h3 class="lbl ok">Employees like</h3>' + ((th.pros || []).length ? bul(th.pros, 3) : '<p class="mut sm">Nothing found.</p>') +
+      '</div><div><h3 class="lbl warn">Employees dislike</h3>' + ((th.cons || []).length ? bul(th.cons, 3) : '<p class="mut sm">Nothing found.</p>') + "</div></div>";
+    if ((c.red_flags || []).length) h += '<h3 class="lbl bad" style="margin-top:10px">Red flags</h3><ul class="bul">' + c.red_flags.slice(0, 3).map((f) => "<li>" + esc(brief(f.issue + (f.detail ? ": " + f.detail : ""), 140)) + " " + ext(f.url, "source") + "</li>").join("") + "</ul>";
+    if (!found && !org) h += '<p class="mut sm">The search found little about this employer. The links below go straight to reviews.</p>';
+    let more = "";
+    if ((c.news || []).length) more += pop("Recent news (" + c.news.length + ")", '<ul class="bul">' + c.news.map((n) => "<li>" + (n.date ? '<span class="mut">' + esc(n.date) + "</span> " : "") + ext(n.url, n.headline) + "</li>").join("") + "</ul>");
+    if ((c.questions_to_ask || []).length) more += pop("Questions to ask them", bul(c.questions_to_ask));
+    more += pop("Read reviews yourself", '<div class="row">' + reviewLinks(l) + "</div>");
+    if ((c.sources || []).length) more += pop("Sources (" + c.sources.length + ")", '<ul class="bul sm">' + c.sources.map((x) => "<li>" + ext(x.url, x.title || x.url) + "</li>").join("") + "</ul>");
+    h += '<div class="pops">' + more + "</div>";
     el.innerHTML = h;
     $("#coRef").onclick = () => { if (confirm("Research the company again? It uses 1 of today's AI requests.")) runCompany(id, true); };
   }
@@ -387,28 +406,7 @@
     if (onJob(id)) { drawCommute(id); drawHero(id); }
   }
 
-  function drawCommute(id) {
-    const j = J(id), el = $("#sec-commute"); if (!el) return;
-    if (j.busy.commute) { el.innerHTML = loadingHTML("Getting there", "Mapping the drive from home…"); return; }
-    const c = j.commute;
-    if (!c) {
-      el.innerHTML = "<h2>Getting there</h2>" + (j.err.commute ? errHTML(j.err.commute, "cmRetry") : '<p class="mut">No commute yet.</p><button class="btn o sm" id="cmRetry">Map the commute</button>');
-      $("#cmRetry").onclick = () => runCommute(id, true);
-      return;
-    }
-    if (c.remote) { el.innerHTML = '<h2>Getting there</h2><p>Remote role: no commute.</p>'; return; }
-    const tone = c.driveAm <= 30 ? ["Easy commute", "var(--ok)"] : c.driveAm <= 50 ? ["Manageable commute", "var(--warn)"] : ["Long commute", "var(--bad)"];
-    const t = (label, v, sub) => '<div class="fact"><small>' + label + "</small><b>" + (v ? esc(v + " min") : "—") + "</b>" + (sub ? '<div class="mut" style="font-size:12px">' + esc(sub) + "</div>" : "") + "</div>";
-    let h = '<div class="hd"><h2>Getting there</h2>' + stamp(c.generated) + '<button class="btn x sm" id="cmRef">Refresh</button></div>';
-    h += '<p><b style="font-weight:500;color:' + tone[1] + '">' + tone[0] + "</b>: " + esc(c.miles + " miles from " + (c.homeLabel || "home")) + (c.route ? ", " + esc(c.route) : "") + ".</p>";
-    h += c.map ? '<img class="map" src="' + c.map + '" alt="Map of the drive from home to ' + esc(c.destLabel) + '">' : "";
-    h += '<div class="times">' + t("Morning rush", c.driveAm, "leaving 8:30 AM") + t("Evening rush", c.drivePm, "leaving 5:30 PM") + t("Off-peak", c.driveOff, "midday") + t("Transit", c.transit, c.transit ? "leaving 8:00 AM" : "no route found") + "</div>";
-    if (c.place && c.place.rating) h += '<p class="sm"><b style="font-weight:500">' + esc(c.place.name) + "</b> on Google: " + esc(c.place.rating) + " ★ (" + esc(Number(c.place.ratings || 0).toLocaleString()) + " reviews)" + (safeUrl(c.place.mapsUrl) ? ' <a href="' + esc(safeUrl(c.place.mapsUrl)) + '" target="_blank" rel="noopener">View ↗</a>' : "") + "</p>";
-    h += '<p class="mut sm">To: ' + esc(c.destLabel) + ". Based on the " + esc(c.destSource || "listing") + ". Weekday traffic estimates from " + esc(c.engine || "Google Maps") + ".</p>";
-    h += '<div class="row"><a class="btn o sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Open in Google Maps ↗</a></div>';
-    el.innerHTML = h;
-    $("#cmRef").onclick = () => runCommute(id, true);
-  }
+  function drawCommute(id) { drawHero(id); }
 
   /* ---------- reach out: find the person, write the email ---------- */
   const comp = (id) => (S.compose[id] = S.compose[id] || { kind: "recruiter", to: "", subject: "", body: "", tips: [] });
@@ -426,45 +424,21 @@
     const r = await call("apollo.dig", { id, refresh, domain });
     j.busy.apollo = false;
     if (r.ok) { j.apollo = r.apollo || null; j.needDomain = !!r.needDomain; } else j.err.apollo = r.error;
-    if (onJob(id)) { drawReach(id); drawHero(id); }
+    if (onJob(id)) { drawReach(id); drawHero(id); drawCompany(id); }
   }
   const apolloNote = () => (S.apolloLeft === undefined || S.apolloLeft === null ? "" : '<span class="mut sm">' + S.apolloLeft + " Apollo credits left today</span>");
 
   function apolloHTML(id) {
+    // Apollo people are drawn with everyone else in drawReach; this keeps only the "wrong company?" fix.
     const j = J(id), a = j.apollo;
-    let h = '<div class="blk" id="apollo"><div class="hd"><h3 style="margin:0">From Apollo</h3>' + (a ? stamp(a.generated) + '<button class="btn x sm" id="apRef">Look again</button>' : "") + "</div>";
-    if (j.busy.apollo) return h + '<p class="mut sm"><span class="spin"></span> Looking up the company and its HR and recruiting people…</p></div>';
-    if (j.err.apollo) return h + errHTML(j.err.apollo, "apRetry") + "</div>";
-    const domainForm = (msg) => '<p class="mut sm">' + msg + '</p><div class="row"><input type="text" id="apDomain" placeholder="company.com" style="max-width:220px" aria-label="Company website">' +
-      '<button class="btn o sm" id="apGo">Look up in Apollo</button></div>';
-    if (!a) return h + (j.needDomain ? domainForm("Apollo needs the company's website. Type it here (for an agency post, the agency's), or run the contact search first.")
-      : '<p class="mut sm">Look up the company and its recruiters and HR people in Apollo. The search is free.</p><div class="row"><button class="btn o sm" id="apGo">Look up in Apollo</button></div>') + "</div>";
-    (a.orgs || []).forEach((o) => {
-      if (o.notFound) { h += '<p class="mut sm">' + esc(o.domain) + ": no company profile in Apollo.</p>"; return; }
-      const bits = [o.employees && Number(o.employees).toLocaleString() + " employees", o.industry, [o.city, o.state].filter(Boolean).join(", "), o.founded && "founded " + o.founded].filter(Boolean);
-      h += '<div class="person"><b>' + esc(o.name || o.domain) + "</b>" + (o.role === "agency" ? ' <span class="tag">Agency</span>' : "") + '<div class="mut sm">' + esc(bits.join(" · ")) + "</div>" +
-        (o.about ? '<div class="sm" style="margin-top:4px">' + esc(o.about) + "</div>" : "") + '<div class="row" style="margin-top:6px">' +
-        (safeUrl(o.website) ? '<a class="btn x sm" href="' + esc(safeUrl(o.website)) + '" target="_blank" rel="noopener">Website ↗</a>' : "") +
-        (safeUrl(o.linkedin) ? '<a class="btn x sm" href="' + esc(safeUrl(o.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") + "</div></div>";
-    });
-    const P = a.people || [];
-    h += P.length ? P.map((p, i) => {
-      const nm = p.revealed ? p.name : [p.first, p.last].filter(Boolean).join(" ");
-      const st = p.revealed ? (p.email ? '<div class="em"><span style="word-break:break-all">' + esc(p.email) + '</span><span class="tag ' + (p.emailStatus === "verified" ? "ok" : "guess") + '">Apollo: ' + esc(p.emailStatus) + "</span></div>" : '<div class="mut sm" style="margin-top:4px">Apollo has no work email for this person.</div>') : "";
-      return '<div class="person"><b>' + esc(nm) + "</b>" + (p.title ? ", " + esc(p.title) : "") + '<div class="mut sm">' + esc(p.org) + (p.role === "agency" ? " (agency)" : "") + (p.city ? " · " + esc(p.city) : "") + "</div>" + st +
-        '<div class="row" style="margin-top:8px">' +
-        (!p.revealed ? '<button class="btn o sm" data-areveal="' + i + '"' + (p.hasEmail ? "" : ' title="Apollo may not have an email for this person"') + ">Get email · 1 credit</button>" : "") +
-        (p.revealed ? '<button class="btn sm" data-awrite="' + i + '">Draft email</button>' : "") +
-        (p.email ? '<button class="btn o sm" data-acopy="' + i + '">Copy email</button>' : "") +
-        (safeUrl(p.linkedin) ? '<a class="btn o sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") + "</div></div>";
-    }).join("") : '<p class="mut sm">Apollo has no recruiting or HR people listed at ' + esc((a.orgs || []).map((o) => o.domain).join(" or ")) + ".</p>";
-    h += '<p class="mut sm" style="margin-top:6px">Last names stay hidden until you get the email. ' + apolloNote() + "</p>";
-    if (!j.needDomain) h += '<details class="sm"><summary class="mut">Wrong company?</summary>' + domainForm("Type the right website and look again.") + "</details>";
-    return h + "</div>";
+    const form = '<div class="row" style="margin-top:6px"><input type="text" id="apDomain" placeholder="company.com" style="max-width:200px" aria-label="Company website"><button class="btn o sm" id="apGo">Look up</button></div>';
+    if (j.err.apollo) return '<p class="mut sm" id="apollo">Apollo: ' + esc(j.err.apollo) + ' <button class="lnk" id="apRetry">Try again</button></p>';
+    const none = !a || !(a.orgs || []).some((o) => !o.notFound);
+    return '<div id="apollo">' + pop(none ? "Apollo couldn't find this company. Type its website" : "Wrong company in Apollo?", form) + "</div>";
   }
 
   function bindApollo(id) {
-    const j = J(id), c = comp(id), el = $("#apollo"); if (!el) return;
+    const j = J(id), c = comp(id), el = $("#sec-reach"); if (!el) return;
     const go = $("#apGo"); if (go) go.onclick = () => { const d = $("#apDomain"); runApollo(id, !!(d && d.value.trim()), d ? d.value.trim() : ""); };
     const rt = $("#apRetry"); if (rt) rt.onclick = () => runApollo(id, false, "");
     const rf = $("#apRef"); if (rf) rf.onclick = () => runApollo(id, true, "");
@@ -485,17 +459,29 @@
   }
 
   function personHTML(p, i) {
-    const tag = p.email_status === "listed" ? '<span class="tag ok">Published</span>' : p.email_status === "pattern_guess" ? '<span class="tag guess">Pattern guess: verify</span>' : "";
-    const v = p._verify ? '<span class="tag ' + (p._verify === "valid" ? "ok" : "guess") + '">Checked: ' + esc(p._verify) + "</span>" : "";
-    return '<div class="person"><b>' + esc(p.name) + "</b>" + (p.title ? ", " + esc(p.title) : "") + (p.org ? '<div class="mut sm">' + esc(p.org) + "</div>" : "") +
-      (p.email ? '<div class="em"><span style="word-break:break-all">' + esc(p.email) + "</span>" + tag + v + "</div>" : '<div class="mut sm" style="margin-top:4px">No email found.</div>') +
-      (p.why ? '<div class="mut sm" style="margin-top:4px">' + esc(p.why) + "</div>" : "") +
-      '<div class="row" style="margin-top:8px">' +
-      '<button class="btn sm" data-write="' + i + '">Draft email</button>' +
-      (p.email ? '<button class="btn o sm" data-copyem="' + i + '">Copy email</button>' : "") +
-      (p.email && S.verify && !p._verify ? '<button class="btn o sm" data-verify="' + i + '">Verify</button>' : "") +
-      (safeUrl(p.linkedin) ? '<a class="btn o sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") +
-      (safeUrl(p.source) ? '<a class="btn x sm" href="' + esc(safeUrl(p.source)) + '" target="_blank" rel="noopener">Where found ↗</a>' : "") + "</div></div>";
+    const linked = safeUrl(p.linkedin) ? '<a class="btn x sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "";
+    if (p.email) {
+      const guess = p.email_status === "pattern_guess" && p._verify !== "valid";
+      return '<div class="hit' + (guess ? " guess" : "") + '"><div class="hitlbl">' + (guess ? "Likely email (pattern guess, verify)" : "✓ Email found") + "</div>" +
+        '<div class="hitem">' + esc(p.email) + "</div>" +
+        '<div class="sm"><b>' + esc(p.name) + "</b>" + (p.title ? " · " + esc(brief(p.title, 70)) : "") + "</div>" +
+        '<div class="row" style="margin-top:8px"><button class="btn sm" data-write="' + i + '">Draft email</button><button class="btn o sm" data-copyem="' + i + '">Copy</button>' +
+        (S.verify && !p._verify ? '<button class="btn x sm" data-verify="' + i + '">Verify</button>' : "") + linked + "</div></div>";
+    }
+    return '<div class="prow"><div class="pwho"><b>' + esc(p.name) + "</b>" + (p.title ? ' <span class="mut">' + esc(brief(p.title, 60)) + "</span>" : "") + '<div class="mut sm">No email found</div></div>' +
+      '<div class="row">' + linked + '<button class="btn x sm" data-write="' + i + '">Draft</button></div></div>';
+  }
+
+  function apolloRow(p, i) {
+    const nm = p.revealed ? p.name : [p.first, p.last].filter(Boolean).join(" ");
+    if (p.revealed && p.email) return '<div class="hit' + (p.emailStatus === "verified" ? "" : " guess") + '"><div class="hitlbl">' + (p.emailStatus === "verified" ? "✓ Email found (Apollo, verified)" : "Email from Apollo (" + esc(p.emailStatus) + ")") + "</div>" +
+      '<div class="hitem">' + esc(p.email) + '</div><div class="sm"><b>' + esc(nm) + "</b>" + (p.title ? " · " + esc(brief(p.title, 70)) : "") + "</div>" +
+      '<div class="row" style="margin-top:8px"><button class="btn sm" data-awrite="' + i + '">Draft email</button><button class="btn o sm" data-acopy="' + i + '">Copy</button>' +
+      (safeUrl(p.linkedin) ? '<a class="btn x sm" href="' + esc(safeUrl(p.linkedin)) + '" target="_blank" rel="noopener">LinkedIn ↗</a>' : "") + "</div></div>";
+    return '<div class="prow"><div class="pwho"><b>' + esc(nm) + "</b>" + (p.title ? ' <span class="mut">' + esc(brief(p.title, 60)) + "</span>" : "") +
+      '<div class="mut sm">' + (p.revealed ? "Apollo has no work email" : esc(p.org || "")) + "</div></div>" +
+      '<div class="row">' + (!p.revealed ? '<button class="btn o sm" data-areveal="' + i + '">Get email · 1 credit</button>' : "") +
+      (p.revealed ? '<button class="btn x sm" data-awrite="' + i + '">Draft</button>' : "") + "</div></div>";
   }
 
   function searchLinks(l) {
@@ -509,25 +495,26 @@
 
   function drawReach(id) {
     const j = J(id), l = lead(id), el = $("#sec-reach"); if (!el) return;
-    const c = comp(id), ct = j.contacts;
+    const c = comp(id), ct = j.contacts, a = j.apollo;
     const keepFocus = document.activeElement && document.activeElement.id && el.contains(document.activeElement) ? document.activeElement.id : "";
-    let h = '<div class="hd"><h2>Who is hiring</h2>' + (ct ? stamp(ct.generated) + '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
-    if (j.busy.contacts) h += '<p class="mut sm"><span class="spin"></span> Searching for the recruiter and hiring team. This takes 30–90 seconds.</p><div class="skel" style="width:50%"></div><div class="skel" style="width:70%"></div>';
-    else if (j.busy.peek && !ct) h += '<div class="skel" style="width:50%"></div>';
-    else if (!ct) {
-      h += j.err.contacts ? errHTML(j.err.contacts, "ctGo") : '<p class="mut sm">Not searched yet.</p><div class="row"><button class="btn o sm" id="ctGo">Search now</button></div>';
-    } else {
-      if (ct.is_agency) h += '<div class="note" style="margin-bottom:8px">Agency post' + (ct.agency ? " (" + esc(ct.agency) + ")" : "") + ": the recruiter can tell you which company it is.</div>";
-      h += (ct.people || []).length ? ct.people.map(personHTML).join("") : '<p class="mut">No named people found. Try the searches below, or a general inbox.</p>';
-      const extra = [];
-      if (ct.email_format && ct.email_format.pattern) extra.push("Email format: <b style=\"font-weight:500\">" + esc(ct.email_format.pattern) + (ct.email_format.domain ? "@" + esc(ct.email_format.domain.replace(/^@/, "")) : "") + "</b> " + ext(ct.email_format.source, "source"));
-      if (ct.general_inbox) extra.push("General inbox: " + esc(ct.general_inbox));
-      if ((ct.posting_emails || []).length) extra.push("On the posting: " + ct.posting_emails.map(esc).join(", "));
-      if (extra.length) h += '<div class="blk"><ul class="clean">' + extra.map((x) => "<li>" + x + "</li>").join("") + "</ul></div>";
-      if ((ct.tips || []).filter(Boolean).length) h += '<div class="blk"><h3>Tips</h3><ul class="clean">' + ct.tips.filter(Boolean).map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul></div>";
-    }
-    if (S.apollo) h += apolloHTML(id);
-    h += '<details class="blk"><summary class="mut sm">Search LinkedIn and Google yourself</summary><div class="row" style="margin-top:8px">' + searchLinks(l) + "</div></details>";
+    const AI = (ct && ct.people) || [], AP = (a && a.people) || [];
+    let h = '<div class="hd"><h2>Who to contact</h2>' + (ct ? '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
+    if (ct && ct.is_agency) h += '<p class="caveat">Agency post' + (ct.agency ? " (" + esc(ct.agency) + ")" : "") + ": the recruiter can tell you who the employer is.</p>";
+    // Found emails first, then everyone else.
+    const hits = [], rest = [];
+    AI.forEach((p, i) => (p.email ? hits : rest).push(personHTML(p, i)));
+    AP.forEach((p, i) => (p.revealed && p.email ? hits : rest).push(apolloRow(p, i)));
+    h += hits.join("");
+    if (rest.length) h += (hits.length ? '<h3 class="lbl" style="margin-top:14px">More people</h3>' : "") + rest.slice(0, 4).join("") + (rest.length > 4 ? pop(rest.length - 4 + " more", rest.slice(4).join("")) : "");
+    if (j.busy.contacts || j.busy.apollo || (j.busy.peek && !ct)) h += '<p class="mut sm" style="margin-top:10px"><span class="spin"></span> ' + (j.busy.contacts ? "Searching the web for the hiring team…" : j.busy.apollo ? "Looking them up in Apollo…" : "Loading…") + "</p>";
+    else if (!hits.length && !rest.length) h += j.err.contacts ? errHTML(j.err.contacts, "ctGo") : '<p class="mut sm">No one found yet.</p>' + (!ct ? '<button class="btn o sm" id="ctGo">Search now</button>' : "");
+    const extra = [];
+    if (ct && ct.email_format && ct.email_format.pattern) extra.push("Email format: " + esc(ct.email_format.pattern) + (ct.email_format.domain ? "@" + esc(ct.email_format.domain.replace(/^@/, "")) : ""));
+    if (ct && ct.general_inbox) extra.push("General inbox: " + esc(ct.general_inbox));
+    if (ct && (ct.posting_emails || []).length) extra.push("On the posting: " + ct.posting_emails.map(esc).join(", "));
+    if (extra.length) h += '<ul class="bul sm" style="margin-top:10px">' + extra.map((x) => "<li>" + x + "</li>").join("") + "</ul>";
+    if (AP.some((p) => !p.revealed)) h += '<p class="mut sm" style="margin-top:8px">Last names stay hidden until you get the email. ' + apolloNote() + "</p>";
+    h += '<div class="pops">' + (S.apollo && !j.busy.apollo ? apolloHTML(id) : "") + pop("Search LinkedIn yourself", '<div class="row">' + searchLinks(l) + "</div>") + "</div>";
 
     if (c.open) h += '<div class="blk" id="composer"><h3>Draft email' + (c.person && c.person.name ? " to " + esc(c.person.name) : "") + "</h3>" +
       (j.busy.draft ? '<p class="mut sm"><span class="spin"></span> Drafting…</p>' : "") +

@@ -645,7 +645,9 @@ function aiRead_(id, refresh) {
     '\n\nGive her a straight read on this job: fit score 1-10 with a one-line verdict, what to lead with, gaps and risks with honest ways to address each, ' +
     'resume tweaks for this job, a 3-4 sentence outreach angle, likely interview questions with the story from her resume that answers each, ' +
     'and next steps (check the posting is still open, who to contact: the agency recruiter for agency posts, and whether to apply now or skip). ' +
-    'Add a caveat when the posting could not be read, or pay or details are missing.';
+    'Add a caveat when the posting could not be read, or pay or details are missing.\n' +
+    'She reads this on her phone, so be brief: the verdict under 20 words; every list item under 15 words; at most 3 items in lead_with, ' +
+    'gaps and resume_tweaks; at most 2 caveats; 5 interview questions with a one-sentence story each; next-step fields one short sentence each.';
   var read = claudeJson_({ system: rules_(), messages: [{ role: 'user', content: user }], schema: READ_SCHEMA, effort: 'medium' });
   read.fetched = !!post.ok;
   read.generated = now_();
@@ -815,13 +817,48 @@ function apolloDomains_(lead, typed) {
   return out.slice(0, 2);
 }
 
+/* The employer's name as Apollo would know it: "Innovative Dining Group (Katsuya, Sushi Roku, etc.)" -> "Innovative Dining Group",
+   "Hospitality group (via Goodwin Recruiting)" -> "Goodwin Recruiting". Empty when the posting hides the employer. */
+function sameDay_(iso) { return String(iso || '').slice(0, 10) === Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
+
+function companyName_(raw) {
+  raw = String(raw || '');
+  var via = raw.match(/\(via ([^)]+)\)/i);
+  if (via) return via[1].trim();
+  var n = raw.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/^(a |an |the )?(chef-driven |luxury |boutique )?(hospitality|restaurant|hotel) (group|company|brand)$/i.test(n) || /unnamed|confidential/i.test(raw)) return '';
+  return n;
+}
+
+function apolloByName_(name) {
+  if (!name) return null;
+  spendApollo_(1);
+  var r = apollo_('post', 'mixed_companies/search', { q_organization_name: name, per_page: 3, page: 1 });
+  var list = (r.organizations || []).concat((r.accounts || []).map(function (a) { return Object.assign({}, a, { id: a.organization_id, primary_domain: a.domain || a.primary_domain }); }));
+  var o = list.filter(function (x) { return x && x.id; })[0];
+  if (!o) return null;
+  return { id: o.id, domain: cleanDomain_(o.primary_domain || o.website_url) || '', name: o.name || name, website: o.website_url || '', linkedin: o.linkedin_url || '',
+    employees: o.estimated_num_employees || '', industry: o.industry || '', city: o.city || '', state: o.state || '', founded: o.founded_year || '', about: String(o.short_description || '').slice(0, 600) };
+}
+
 function apolloDig_(id, refresh, typed) {
-  if (!refresh && !typed) { var hit = cached_(APOLLO_TAB, id); if (hit) return { apollo: hit, cached: true, apolloLeft: apolloLeft_() }; }
+  if (!refresh && !typed) {
+    var hit = cached_(APOLLO_TAB, id);
+    var empty = hit && !arr_(hit.people).length && !arr_(hit.orgs).some(function (o) { return !o.notFound; });
+    if (hit && (!empty || (hit.v === 2 && sameDay_(hit.generated)))) return { apollo: hit, cached: true, apolloLeft: apolloLeft_() };
+  }
   var lead = findLead_(id);
   var domains = apolloDomains_(lead, typed);
-  if (!domains.length) return { apollo: null, needDomain: true, apolloLeft: apolloLeft_() };
   var prev = cached_(APOLLO_TAB, id) || {};
   var orgs = [], people = [];
+  var addPeople = function (found, org, d) {
+    found.forEach(function (p) {
+      if (!p || !p.id) return;
+      var old = (prev.people || []).filter(function (x) { return x.id === p.id; })[0];
+      people.push(old && old.revealed ? old : { id: p.id, first: p.first_name || '', last: p.last_name_obfuscated || p.last_name || '', title: p.title || '',
+        org: (p.organization && p.organization.name) || org.name || d.domain, domain: d.domain, role: d.role, hasEmail: p.has_email === true || /^(yes|true)$/i.test(String(p.has_email)) });
+    });
+  };
   domains.forEach(function (d) {
     var org = (prev.orgs || []).filter(function (o) { return o.domain === d.domain; })[0];
     if (!org) {
@@ -830,18 +867,23 @@ function apolloDig_(id, refresh, typed) {
       org = o ? { domain: d.domain, role: d.role, name: o.name || '', website: o.website_url || '', linkedin: o.linkedin_url || '', employees: o.estimated_num_employees || '',
         industry: o.industry || '', city: o.city || '', state: o.state || '', founded: o.founded_year || '', about: String(o.short_description || '').slice(0, 600) } : { domain: d.domain, role: d.role, notFound: true };
     }
+    if (org.notFound) return; // a wrong guess; the name search below takes over
     orgs.push(org);
-    var found = apollo_('post', 'mixed_people/api_search', { q_organization_domains_list: [d.domain], person_titles: APOLLO_TITLES, include_similar_titles: 'true', per_page: 12, page: 1 }).people || [];
-    found.forEach(function (p) {
-      if (!p || !p.id) return;
-      var old = (prev.people || []).filter(function (x) { return x.id === p.id; })[0];
-      people.push(old && old.revealed ? old : { id: p.id, first: p.first_name || '', last: p.last_name_obfuscated || p.last_name || '', title: p.title || '',
-        org: (p.organization && p.organization.name) || org.name || d.domain, domain: d.domain, role: d.role, hasEmail: p.has_email === true || /^(yes|true)$/i.test(String(p.has_email)) });
-    });
+    addPeople(apollo_('post', 'mixed_people/api_search', { q_organization_domains_list: [d.domain], person_titles: APOLLO_TITLES, include_similar_titles: 'true', per_page: 12, page: 1 }).people || [], org, d);
   });
+  if (!orgs.length && !typed) {
+    var named = (prev.orgs || []).filter(function (o) { return o.byName; })[0] || apolloByName_(companyName_(lead.company) || (cached_(CONTACTS_TAB, id) || {}).hiring_org);
+    if (named) {
+      named.byName = true; named.role = 'company';
+      orgs.push(named);
+      var nd = { domain: named.domain, role: 'company' };
+      addPeople(apollo_('post', 'mixed_people/api_search', { organization_ids: [named.id], person_titles: APOLLO_TITLES, include_similar_titles: 'true', per_page: 12, page: 1 }).people || [], named, nd);
+    }
+  }
+  if (!orgs.length) { if (!typed) putCache_(APOLLO_TAB, id, { orgs: [], people: [], generated: now_(), v: 2 }); return { apollo: null, needDomain: true, apolloLeft: apolloLeft_() }; }
   var rank = function (p) { var t = (p.title || '').toLowerCase(); return /talent|recruit/.test(t) ? 0 : /people|human|hr\b|hr /.test(t) ? 1 : /learning|training/.test(t) ? 2 : 3; };
   people.sort(function (a, b) { return rank(a) - rank(b); });
-  var out = { orgs: orgs, people: people.slice(0, 15), generated: now_() };
+  var out = { orgs: orgs, people: people.slice(0, 15), generated: now_(), v: 2 };
   putCache_(APOLLO_TAB, id, out);
   return { apollo: out, cached: false, apolloLeft: apolloLeft_() };
 }
@@ -885,7 +927,7 @@ function webJson_(system, user, searches, fetches, what) {
   for (var turn = 0; turn < 3; turn++) {
     data = claude_({
       system: system, messages: messages, effort: 'low', maxTokens: 12000,
-      tools: [{ type: 'web_search_20260209', name: 'web_search', max_uses: searches }, { type: 'web_fetch_20260209', name: 'web_fetch', max_uses: fetches }]
+      tools: [{ type: 'web_search_20260209', name: 'web_search', max_uses: searches }].concat(fetches ? [{ type: 'web_fetch_20260209', name: 'web_fetch', max_uses: fetches }] : [])
     });
     if (data.stop_reason !== 'pause_turn') break;
     messages = [messages[0], { role: 'assistant', content: data.content }];
@@ -904,26 +946,31 @@ function str_(s) { return s == null ? '' : String(s); }
 /* ---------- Company read: what it is, what people say about working there ---------- */
 
 function companyRead_(id, refresh) {
-  if (!refresh) { var hit = cached_(COMPANY_TAB, id); if (hit) return { company: hit, cached: true, aiLeft: aiLeft_() }; }
+  if (!refresh) { var hit = cached_(COMPANY_TAB, id); if (hit && (arr_(hit.sources).length || (hit.v === 2 && sameDay_(hit.generated)))) return { company: hit, cached: true, aiLeft: aiLeft_() }; }
   var lead = findLead_(id);
   spendAi_();
   var system = rules_() + '\nNow you are researching an employer so she can decide whether to apply and prepare. Use web search. ' +
     'Every claim must come from a page you found; put that page in sources (and in the url field where there is one). If you find nothing on a point, ' +
     'say "Not found" rather than guessing. Employee reviews: report ratings and recurring themes from Glassdoor, Indeed, Comparably, Reddit or similar, ' +
     'with the site and link, and say how many reviews or how recent they are when shown. Do not quote reviews at length or name individual reviewers. ' +
-    'If the posting is from a staffing agency and hides the client, research the agency, say the client is unnamed, and do not guess who it is.';
-  var user = 'JOB:\n' + leadText_(lead) +
+    'If the posting is from a staffing agency and hides the client, research the agency, say the client is unnamed, and do not guess who it is. ' +
+    'If a search returns an error or nothing useful, try a different query (the company name alone, its brands, its website). ' +
+    'Never report that a tool failed; use "Not found" for any point you could not confirm. ' +
+    'Be brief, she reads this on her phone: bottom_line under 25 words, overview one sentence, at most 3 pros and 3 cons of under 12 words each.';
+  var brand = companyName_(lead.company);
+  var user = 'JOB:\n' + leadText_(lead) + (brand ? '\nEMPLOYER NAME TO SEARCH: ' + brand : '') +
     '\n\nResearch the employer: what the company is and does, size, locations, ownership, recent news from the last 12-18 months, ' +
     'what employees say (ratings and the recurring pros and cons, especially for HR, managers and hospitality staff), any red flags ' +
     '(lawsuits, wage or labor claims, layoffs, closures, very high turnover, leadership churn), who leads HR or people if public, ' +
     'the most likely office address for this role, and 3-5 smart questions she could ask in an interview based on what you found.\n' +
-    'Do at most 6 searches. End your answer with one JSON object in a ```json block, shaped exactly like:\n' +
+    'Do at most 8 searches. End your answer with one JSON object in a ```json block, shaped exactly like:\n' +
     '{"company":"","is_agency_post":false,"agency_note":"","overview":"","size":"","locations":"","ownership":"",' +
     '"likely_office":{"address":"","confidence":"high|medium|low|unknown","source":""},' +
     '"ratings":[{"site":"","rating":"","reviews":"","url":""}],"employee_themes":{"pros":[""],"cons":[""]},' +
     '"news":[{"date":"","headline":"","url":""}],"red_flags":[{"issue":"","detail":"","url":""}],' +
     '"people_team":"","questions_to_ask":[""],"bottom_line":"","sources":[{"title":"","url":""}]}';
-  var c = webJson_(system, user, 6, 3, 'The company research');
+  var c = webJson_(system, user, 8, 0, 'The company research');
+  if (!arr_(c.sources).length) c = webJson_(system, user + '\nA first attempt found nothing. Search again with simpler queries.', 8, 0, 'The company research');
   var lo = c.likely_office || {};
   var out = {
     company: str_(c.company) || lead.company,
@@ -939,7 +986,7 @@ function companyRead_(id, refresh) {
     questions_to_ask: arr_(c.questions_to_ask).map(str_).filter(String),
     bottom_line: str_(c.bottom_line),
     sources: arr_(c.sources).map(function (x) { return { title: str_(x && x.title), url: url_(x && x.url) }; }).filter(function (x) { return x.url; }),
-    generated: now_()
+    generated: now_(), v: 2
   };
   putCache_(COMPANY_TAB, id, out);
   return { company: out, cached: false, aiLeft: aiLeft_() };
