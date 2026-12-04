@@ -1,0 +1,963 @@
+/**
+ * The job-search portal backend (jgoco.me/alyssa/).
+ *
+ * One Apps Script web app, deployed "Execute as: me" and "Who has access: Anyone".
+ * The page sends every request as a POST with a JSON body: { action, pass, ...data }.
+ *
+ * Nothing secret lives in this file. Set these in Project Settings -> Script Properties:
+ *   SHEET_ID           the job leads spreadsheet
+ *   PASSCODE           what Alyssa types on the portal's gate
+ *   ANTHROPIC_API_KEY  for the AI read, tailoring, outreach drafts and the contact finder
+ * Optional:
+ *   HOME_ORIGIN        where commutes start, e.g. her neighborhood (never in this file)
+ *   SEARCH_GOAL        what she is looking for, in one phrase, for the AI prompts
+ *   AI_DAILY_LIMIT     AI calls allowed per day (default 40)
+ *   HUNTER_API_KEY     turns on "Verify" for emails (hunter.io email verifier)
+ *   MAPS_API_KEY       Google Maps Platform key (Routes API + Places API (New)) for live-traffic
+ *                      commutes and exact office addresses; without it the built-in Maps service is used
+ *
+ * The Leads tab's columns A-L belong to the nightly agent and are never reordered, renamed or
+ * inserted into. The portal writes Status (column I) and its own columns from M onward, which it
+ * finds by their header names in row 1. Everything else lives in tabs this script creates.
+ */
+
+var MODEL = 'claude-sonnet-5-5';
+var API_URL = 'https://api.anthropic.com/v1/messages';
+var TZ = 'America/Los_Angeles';
+
+var LEADS_TAB = 'Leads';
+var BASE_TAB = 'Base Resume';
+var TAILORED_TAB = 'Tailored Resumes';
+var READS_TAB = 'AI Reads';
+var CONTACTS_TAB = 'Contacts';
+var OUTREACH_TAB = 'Outreach';
+var COMPANY_TAB = 'Company Reads';
+var COMMUTE_TAB = 'Commutes';
+
+var STATUSES = ['To check', 'Applied', 'Interviewing', 'Pass'];
+// Columns A-L, in the nightly agent's order. Read by position, never written except Status (I).
+var FIXED = ['role', 'company', 'fit', 'pay', 'location', 'what', 'how', 'link', 'status', 'notes', 'dateFound', 'emailed'];
+var STATUS_COL = 9; // I
+// The portal's own columns (M onward), found or created by header name.
+var PORTAL_COLS = {
+  id: 'Portal ID',
+  starred: 'Starred',
+  applied: 'Date applied',
+  followUp: 'Follow-up date',
+  privateNotes: 'Private notes',
+  updated: 'Portal updated'
+};
+
+/* ---------- entry points ---------- */
+
+function doGet() {
+  return json_({ ok: true, app: 'alyssa-portal' });
+}
+
+function doPost(e) {
+  var req;
+  try {
+    req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+  } catch (err) {
+    return json_({ ok: false, error: 'That request could not be read.' });
+  }
+  try {
+    // The Gmail drafter (Drafter.gs, its own project) collects a stashed draft by its one-time id.
+    if (req.action === 'draft.take') return json_(takeDraft_(req.id));
+    var gate = checkPass_(req.pass);
+    if (gate) return json_(gate);
+    var fn = ACTIONS[req.action];
+    if (!fn) return json_({ ok: false, error: 'Unknown action.' });
+    var out = fn(req) || {};
+    if (out.ok === undefined) out.ok = true;
+    return json_(out);
+  } catch (err) {
+    console.error(err && err.stack || err);
+    return json_({ ok: false, error: friendly_(err) });
+  }
+}
+
+var ACTIONS = {
+  ping: function () { return { ok: true, ai: !!prop_('ANTHROPIC_API_KEY'), verify: !!prop_('HUNTER_API_KEY'), home: !!prop_('HOME_ORIGIN'), aiLeft: aiLeft_() }; },
+  leads: function () { return { leads: readLeads_(), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY') }; },
+  update: function (r) { return { lead: updateLead_(r.id, r.fields || {}) }; },
+  'resume.get': function (r) { return getResume_(r.leadId); },
+  'resume.save': function (r) { return saveResume_(r); },
+  'ai.read': function (r) { return aiRead_(r.id, !!r.refresh); },
+  'ai.tailor': function (r) { return aiTailor_(r.id, r.resume); },
+  'ai.outreach': function (r) { return aiOutreach_(r.id, r.contact || {}, r.kind || 'recruiter', r.note || ''); },
+  'ai.company': function (r) { return companyRead_(r.id, !!r.refresh); },
+  'commute': function (r) { return commute_(r.id, !!r.refresh); },
+  'job.peek': function (r) {
+    return { read: cached_(READS_TAB, r.id), company: cached_(COMPANY_TAB, r.id), contacts: cached_(CONTACTS_TAB, r.id), outreach: listOutreach_(r.id), aiLeft: aiLeft_() };
+  },
+  'contacts.find': function (r) { return findContacts_(r.id, !!r.refresh); },
+  'contacts.verify': function (r) { return verifyEmail_(r.email); },
+  'outreach.log': function (r) { return logOutreach_(r); },
+  'outreach.list': function (r) { return { items: listOutreach_(r.id) }; },
+  'draft.stash': function (r) { return stashDraft_(r); }
+};
+
+/* ---------- auth, limits, plumbing ---------- */
+
+function checkPass_(pass) {
+  var want = prop_('PASSCODE');
+  if (!want) return { ok: false, error: 'The portal is not set up yet (no passcode in Script Properties).' };
+  var cache = CacheService.getScriptCache();
+  var fails = Number(cache.get('fails') || 0);
+  if (fails >= 25) return { ok: false, error: 'Too many wrong passcodes. Try again in 15 minutes.', code: 'locked' };
+  if (typeof pass !== 'string' || !same_(pass, want)) {
+    cache.put('fails', String(fails + 1), 900);
+    return { ok: false, error: 'That passcode did not work.', code: 'passcode' };
+  }
+  return null;
+}
+
+// Compares without stopping at the first different character.
+function same_(a, b) {
+  if (a.length !== b.length) return false;
+  var d = 0;
+  for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function friendly_(err) {
+  var m = String(err && err.message || err);
+  if (/^USER:/.test(m)) return m.slice(5);
+  if (/Address unavailable|DNS|timed out|Timeout/i.test(m)) return 'The connection timed out. Try again in a minute.';
+  if (/openById|not found|permission/i.test(m)) return 'The portal could not open the Sheet. Check SHEET_ID and that the script owner can edit it.';
+  return 'Something went wrong on the server. Try again, and tell Jordan if it keeps happening.';
+}
+
+function userErr_(m) { return new Error('USER:' + m); }
+
+function ss_() {
+  var id = prop_('SHEET_ID');
+  if (!id) throw userErr_('The portal is not set up yet (no SHEET_ID in Script Properties).');
+  return SpreadsheetApp.openById(id);
+}
+
+function tab_(name, headers) {
+  var ss = ss_();
+  var sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    if (headers) {
+      sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+  }
+  return sh;
+}
+
+function today_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
+function now_() { return Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd'T'HH:mm:ss"); }
+
+function dateStr_(v) {
+  if (!v) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') return isNaN(v) ? '' : Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
+  var s = String(v).trim();
+  var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[0];
+  var d = new Date(s);
+  return isNaN(d) ? s : Utilities.formatDate(d, TZ, 'yyyy-MM-dd');
+}
+
+function withLock_(fn) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+function aiLeft_() {
+  var limit = Number(prop_('AI_DAILY_LIMIT') || 40);
+  var used = Number(prop_('AI_USED_' + today_()) || 0);
+  return Math.max(0, limit - used);
+}
+
+// Counts one AI call against today's limit, or refuses with a friendly message.
+function spendAi_() {
+  if (!prop_('ANTHROPIC_API_KEY')) throw userErr_('AI is not set up yet (no ANTHROPIC_API_KEY in Script Properties).');
+  withLock_(function () {
+    var props = PropertiesService.getScriptProperties();
+    var key = 'AI_USED_' + today_();
+    var limit = Number(props.getProperty('AI_DAILY_LIMIT') || 40);
+    var used = Number(props.getProperty(key) || 0);
+    if (used >= limit) throw userErr_('That is all ' + limit + ' AI requests for today. They reset at midnight.');
+    props.setProperty(key, String(used + 1));
+    // Old counters are not needed after a day.
+    Object.keys(props.getProperties()).forEach(function (k) {
+      if (/^AI_USED_/.test(k) && k !== key) props.deleteProperty(k);
+    });
+  });
+}
+
+/* ---------- Leads ---------- */
+
+function portalCols_(sh) {
+  var lastCol = Math.max(sh.getLastColumn(), 12);
+  var head = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  var cols = {};
+  Object.keys(PORTAL_COLS).forEach(function (k) {
+    for (var c = 12; c < head.length; c++) { // only M onward
+      if (String(head[c]).trim() === PORTAL_COLS[k]) { cols[k] = c + 1; return; }
+    }
+  });
+  var missing = Object.keys(PORTAL_COLS).filter(function (k) { return !cols[k]; });
+  if (missing.length) {
+    var next = lastCol + 1;
+    missing.forEach(function (k) {
+      sh.getRange(1, next).setValue(PORTAL_COLS[k]).setFontWeight('bold');
+      cols[k] = next++;
+    });
+  }
+  return cols;
+}
+
+function linkOf_(formula, rich, value) {
+  var m = String(formula || '').match(/HYPERLINK\(\s*"([^"]+)"/i);
+  if (m) return m[1];
+  var u = rich && rich.getLinkUrl && rich.getLinkUrl();
+  if (u) return u;
+  var v = String(value || '').trim();
+  return /^https?:\/\//i.test(v) ? v : '';
+}
+
+function readLeads_() {
+  return withLock_(function () {
+    var sh = ss_().getSheetByName(LEADS_TAB);
+    if (!sh) throw userErr_('The Sheet has no "Leads" tab.');
+    var cols = portalCols_(sh);
+    var n = sh.getLastRow() - 1;
+    if (n < 1) return [];
+    var width = sh.getLastColumn();
+    var rng = sh.getRange(2, 1, n, width);
+    var vals = rng.getValues();
+    var links = sh.getRange(2, 8, n, 1);
+    var formulas = links.getFormulas();
+    var rich = links.getRichTextValues();
+    var newIds = [];
+    var out = [];
+    vals.forEach(function (row, i) {
+      if (!String(row[0]).trim() && !String(row[1]).trim()) return;
+      var lead = { row: i + 2 };
+      FIXED.forEach(function (f, c) { lead[f] = row[c] instanceof Date ? dateStr_(row[c]) : String(row[c] == null ? '' : row[c]).trim(); });
+      lead.dateFound = dateStr_(row[10]);
+      lead.link = linkOf_(formulas[i][0], rich[i][0], row[7]);
+      var id = String(row[cols.id - 1] || '').trim();
+      if (!id) { id = 'L' + Utilities.getUuid().replace(/-/g, '').slice(0, 10); newIds.push([i + 2, id]); }
+      lead.id = id;
+      lead.starred = row[cols.starred - 1] === true || /^(true|yes|1|★)$/i.test(String(row[cols.starred - 1]));
+      lead.applied = dateStr_(row[cols.applied - 1]);
+      lead.followUp = dateStr_(row[cols.followUp - 1]);
+      lead.privateNotes = String(row[cols.privateNotes - 1] || '');
+      lead.updated = row[cols.updated - 1] instanceof Date ? Utilities.formatDate(row[cols.updated - 1], TZ, "yyyy-MM-dd'T'HH:mm:ss") : String(row[cols.updated - 1] || '');
+      out.push(lead);
+    });
+    // New rows from the nightly agent get a stable id in the portal's own column.
+    newIds.forEach(function (p) { sh.getRange(p[0], cols.id).setValue(p[1]); });
+    return out;
+  });
+}
+
+function findLead_(id) {
+  var all = readLeads_();
+  for (var i = 0; i < all.length; i++) if (all[i].id === id) return all[i];
+  throw userErr_('That lead is no longer in the Sheet. Reload the page.');
+}
+
+function updateLead_(id, f) {
+  var lead = findLead_(id);
+  return withLock_(function () {
+    var sh = ss_().getSheetByName(LEADS_TAB);
+    var cols = portalCols_(sh);
+    // Find the row again by id under the lock, in case rows moved.
+    var ids = sh.getRange(2, cols.id, Math.max(sh.getLastRow() - 1, 1), 1).getValues();
+    var row = 0;
+    for (var i = 0; i < ids.length; i++) if (String(ids[i][0]).trim() === id) { row = i + 2; break; }
+    if (!row) throw userErr_('That lead is no longer in the Sheet. Reload the page.');
+    if (f.status !== undefined) {
+      if (STATUSES.indexOf(f.status) < 0) throw userErr_('Unknown status.');
+      sh.getRange(row, STATUS_COL).setValue(f.status);
+      lead.status = f.status;
+      if (f.status === 'Applied' && !lead.applied && f.applied === undefined) f.applied = today_();
+    }
+    var dateOk = function (s) { return s === '' || /^\d{4}-\d{2}-\d{2}$/.test(s); };
+    if (f.applied !== undefined) { if (!dateOk(f.applied)) throw userErr_('Dates look like 2026-12-04.'); sh.getRange(row, cols.applied).setValue(f.applied ? "'" + f.applied : ''); lead.applied = f.applied; }
+    if (f.followUp !== undefined) { if (!dateOk(f.followUp)) throw userErr_('Dates look like 2026-12-04.'); sh.getRange(row, cols.followUp).setValue(f.followUp ? "'" + f.followUp : ''); lead.followUp = f.followUp; }
+    if (f.privateNotes !== undefined) { var t = String(f.privateNotes).slice(0, 20000); sh.getRange(row, cols.privateNotes).setValue(t); lead.privateNotes = t; }
+    if (f.starred !== undefined) { sh.getRange(row, cols.starred).setValue(!!f.starred); lead.starred = !!f.starred; }
+    lead.updated = now_();
+    sh.getRange(row, cols.updated).setValue("'" + lead.updated);
+    return lead;
+  });
+}
+
+/* ---------- Resume ---------- */
+
+function cell_(v) { return String(v == null ? '' : v).trim(); }
+
+function parseResume_(rows) {
+  var r = { header: {}, _headerLabels: {}, headerOther: [], summary: '', skills: [], experience: [], education: [], certifications: [], awards: [], notes: [], extra: [], _skillsJoin: '' };
+  var role = null;
+  var summary = [];
+  rows.forEach(function (row) {
+    var sec = cell_(row[0]).toLowerCase(), item = cell_(row[1]), detail = cell_(row[2]), content = cell_(row[3]);
+    if (!sec && !item && !detail && !content) return;
+    if (/^header/.test(sec)) {
+      var k = item.toLowerCase();
+      var key = /name/.test(k) ? 'name' : /cred|cert|designation/.test(k) ? 'credentials' : /locat|city|address/.test(k) ? 'location'
+        : /mail/.test(k) ? 'email' : /phone|tel|mobile/.test(k) ? 'phone' : /linked|url|web/.test(k) ? 'linkedin'
+        : /head|tag|banner|title|brand/.test(k) ? 'headline' : '';
+      var val = content || detail;
+      if (key && !r.header[key]) { r.header[key] = val; r._headerLabels[key] = [item, content ? detail : '', content ? 'content' : 'detail']; }
+      else r.headerOther.push({ item: item, detail: detail, content: content });
+    } else if (/^summ/.test(sec)) {
+      summary.push(content || detail || item);
+    } else if (/^skill|^areas|^expert/.test(sec)) {
+      var s = content || item || detail;
+      if (/[;|•]/.test(s) || (s.split(',').length > 2)) {
+        r._skillsJoin = /;/.test(s) ? '; ' : /\|/.test(s) ? ' | ' : /•/.test(s) ? ' • ' : ', ';
+        s.split(/\s*[;|•,]\s*/).forEach(function (x) { if (x) r.skills.push(x); });
+      } else if (s) r.skills.push(s);
+    } else if (/^exp|^work|^prof/.test(sec)) {
+      if (item.toLowerCase() === 'bullet') {
+        if (!role) { role = { title: '', org: '', meta: '', bullets: [] }; r.experience.push(role); }
+        role.bullets.push({ label: detail, text: content });
+      } else if (item.toLowerCase() === 'role') {
+        role = { title: detail, org: '', meta: content, bullets: [], _shape: 'role' };
+        r.experience.push(role);
+      } else {
+        role = { title: item, org: detail, meta: content, bullets: [] };
+        r.experience.push(role);
+      }
+    } else if (/^educ/.test(sec)) r.education.push({ item: item, detail: detail, content: content });
+    else if (/^cert|^licen/.test(sec)) r.certifications.push({ item: item, detail: detail, content: content });
+    else if (/^award|^honor/.test(sec)) r.awards.push({ item: item, detail: detail, content: content });
+    else if (/^note/.test(sec)) r.notes.push({ item: item, detail: detail, content: content });
+    else r.extra.push([cell_(row[0]), item, detail, content]);
+  });
+  r.summary = summary.join('\n');
+  return r;
+}
+
+function resumeToRows_(r) {
+  var rows = [];
+  var H = r.header || {};
+  [['Name', 'name'], ['Credentials', 'credentials'], ['Location', 'location'], ['Email', 'email'], ['Phone', 'phone'], ['LinkedIn', 'linkedin'], ['Headline', 'headline']]
+    .forEach(function (p) {
+      if (!H[p[1]]) return;
+      var lab = (r._headerLabels || {})[p[1]]; // keep the Sheet's own label and column
+      if (lab && lab[2] === 'detail') rows.push(['Header', lab[0], H[p[1]], '']);
+      else rows.push(['Header', lab ? lab[0] : p[0], lab ? lab[1] : '', H[p[1]]]);
+    });
+  (r.headerOther || []).forEach(function (o) { rows.push(['Header', o.item || '', o.detail || '', o.content || '']); });
+  String(r.summary || '').split('\n').forEach(function (p) { if (p.trim()) rows.push(['Summary', '', '', p.trim()]); });
+  if (r._skillsJoin) rows.push(['Skills', '', '', (r.skills || []).join(r._skillsJoin)]);
+  else (r.skills || []).forEach(function (s) { rows.push(['Skills', '', '', s]); });
+  (r.experience || []).forEach(function (x) {
+    if (x._shape === 'role') rows.push(['Experience', 'role', x.title || '', x.meta || '']);
+    else rows.push(['Experience', x.title || '', x.org || '', x.meta || '']);
+    (x.bullets || []).forEach(function (b) { rows.push(['Experience', 'bullet', b.label || '', b.text || '']); });
+  });
+  [['Education', 'education'], ['Certifications', 'certifications'], ['Awards', 'awards'], ['Note', 'notes']].forEach(function (p) {
+    (r[p[1]] || []).forEach(function (o) { rows.push([p[0], o.item || '', o.detail || '', o.content || '']); });
+  });
+  (r.extra || []).forEach(function (row) { rows.push(row); });
+  return rows;
+}
+
+function baseResume_() {
+  var sh = ss_().getSheetByName(BASE_TAB);
+  if (!sh) throw userErr_('The Sheet has no "Base Resume" tab.');
+  var n = sh.getLastRow() - 1;
+  var rows = n > 0 ? sh.getRange(2, 1, n, 4).getValues() : [];
+  return parseResume_(rows);
+}
+
+function tailoredRows_() {
+  var sh = tab_(TAILORED_TAB, ['Lead ID', 'Version', 'Resume JSON', 'Updated at']);
+  var n = sh.getLastRow() - 1;
+  return { sh: sh, rows: n > 0 ? sh.getRange(2, 1, n, 4).getValues() : [] };
+}
+
+function getResume_(leadId) {
+  var out = { base: baseResume_(), index: {} };
+  var t = tailoredRows_();
+  t.rows.forEach(function (row) {
+    var id = cell_(row[0]), v = Number(row[1]) || 0;
+    if (!id) return;
+    var prev = out.index[id];
+    if (!prev || v >= prev.version) out.index[id] = { version: v, updated: cell_(row[3]) };
+    if (leadId && id === leadId && (!out.tailored || v >= out.tailored.version)) {
+      try { out.tailored = { version: v, updated: cell_(row[3]), resume: JSON.parse(row[2]) }; } catch (e) {}
+    }
+  });
+  return out;
+}
+
+function cleanResume_(r) {
+  if (!r || typeof r !== 'object' || !Array.isArray(r.experience)) throw userErr_('That resume could not be saved (it looks empty).');
+  var s = JSON.stringify(r);
+  if (s.length > 45000) throw userErr_('That resume is too long to save.');
+  return JSON.parse(s);
+}
+
+function saveResume_(req) {
+  var r = cleanResume_(req.resume);
+  if (req.base) {
+    // Only when she explicitly saves the base. The old tab is kept as a dated backup first.
+    return withLock_(function () {
+      var ss = ss_();
+      var sh = ss.getSheetByName(BASE_TAB);
+      if (!sh) throw userErr_('The Sheet has no "Base Resume" tab.');
+      var stamp = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HHmm');
+      sh.copyTo(ss).setName('Base Resume backup ' + stamp).hideSheet();
+      var head = sh.getRange(1, 1, 1, 4).getValues();
+      var rows = resumeToRows_(r);
+      sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), Math.max(sh.getLastColumn(), 4)).clearContent();
+      if (rows.length) sh.getRange(2, 1, rows.length, 4).setValues(rows);
+      if (!cell_(head[0][0])) sh.getRange(1, 1, 1, 4).setValues([['Section', 'Item', 'Detail', 'Content']]);
+      return { base: parseResume_(rows), saved: now_() };
+    });
+  }
+  if (!req.leadId) throw userErr_('Pick a job for this tailored copy.');
+  findLead_(req.leadId);
+  return withLock_(function () {
+    var t = tailoredRows_();
+    var v = 0;
+    t.rows.forEach(function (row) { if (cell_(row[0]) === req.leadId) v = Math.max(v, Number(row[1]) || 0); });
+    var updated = now_();
+    t.sh.appendRow([req.leadId, v + 1, JSON.stringify(r), "'" + updated]);
+    return { tailored: { version: v + 1, updated: updated, resume: r } };
+  });
+}
+
+function resumeText_(r) {
+  var L = [];
+  var H = r.header || {};
+  L.push([H.name, H.credentials].filter(String).join(', '));
+  if (H.headline) L.push(H.headline);
+  if (r.summary) L.push('', 'SUMMARY', r.summary);
+  if ((r.skills || []).length) L.push('', 'SKILLS', r.skills.join(' · '));
+  L.push('', 'EXPERIENCE');
+  (r.experience || []).forEach(function (x, i) {
+    L.push('[role ' + i + '] ' + [x.title, x.org, x.meta].filter(String).join(' | '));
+    (x.bullets || []).forEach(function (b, j) { L.push('  [b:' + i + ':' + j + '] ' + (b.label ? b.label + ': ' : '') + b.text); });
+  });
+  var list = function (name, a) { if ((a || []).length) { L.push('', name); a.forEach(function (o) { L.push('- ' + [o.item, o.detail, o.content].filter(String).join(', ')); }); } };
+  list('EDUCATION', r.education); list('CERTIFICATIONS', r.certifications); list('AWARDS', r.awards);
+  return L.join('\n');
+}
+
+/* ---------- Claude ---------- */
+
+function claude_(o) {
+  var body = {
+    model: MODEL,
+    max_tokens: o.maxTokens || 16000,
+    system: o.system,
+    messages: o.messages,
+    output_config: { effort: o.effort || 'medium' },
+    fallbacks: 'default'
+  };
+  if (o.schema) body.output_config.format = { type: 'json_schema', schema: o.schema };
+  if (o.tools) body.tools = o.tools;
+  var res = UrlFetchApp.fetch(API_URL, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-api-key': prop_('ANTHROPIC_API_KEY'),
+      'anthropic-version': '2026-10-21',
+      'anthropic-beta': 'server-side-fallback-2026-07-01'
+    },
+    payload: JSON.stringify(body),
+    muteHttpExceptions: true
+  });
+  var code = res.getResponseCode();
+  var data;
+  try { data = JSON.parse(res.getContentText()); } catch (e) { data = {}; }
+  if (code === 401 || code === 403) throw userErr_('The AI key was refused. Jordan needs to check ANTHROPIC_API_KEY.');
+  if (code === 429 || code === 529) throw userErr_('The AI is busy right now. Try again in a minute.');
+  if (code >= 400) { console.error(res.getContentText()); throw userErr_('The AI request failed (' + code + '). Try again in a minute.'); }
+  if (data.stop_reason === 'refusal') throw userErr_('The AI declined this one. Try rewording or ask Jordan.');
+  return data;
+}
+
+function textOf_(data) {
+  return (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');
+}
+
+function claudeJson_(o) {
+  var data = claude_(o);
+  if (data.stop_reason === 'max_tokens') throw userErr_('The AI answer ran long and got cut off. Try again.');
+  try { return JSON.parse(textOf_(data)); } catch (e) { throw userErr_('The AI answer came back garbled. Try again.'); }
+}
+
+/* Who she is comes from her resume in the Sheet, and what she wants from SEARCH_GOAL, so no personal
+   details live in this public file. */
+function rules_() {
+  var H = {};
+  try { H = baseResume_().header || {}; } catch (e) {}
+  var who = [H.name, H.credentials].filter(String).join(', ') || 'the job seeker';
+  var goal = prop_('SEARCH_GOAL') || 'an HR, people operations or training/L&D role near home';
+  return 'You are helping ' + who + (H.location ? ' (based in ' + H.location + ')' : '') + ' with a job search. Her background is in the resume you are given. ' +
+    'She wants ' + goal + '.\n' +
+    'Rules: use only facts that appear in her resume or the job details given. Never invent experience, employers, titles, dates, numbers, ' +
+    'certifications or results. If something the job wants is missing from her background, name it as a gap and suggest an honest way to address it. ' +
+    'Write plainly and warmly, without hype.';
+}
+
+/* Posting text, when the page lets us read it. */
+function fetchPosting_(url) {
+  if (!url) return { ok: false, why: 'no link' };
+  try {
+    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true, headers: { 'User-Agent': 'Mozilla/5.0 (compatible; job-portal)' } });
+    if (res.getResponseCode() !== 200) return { ok: false, why: 'the page answered ' + res.getResponseCode() };
+    var html = res.getContentText();
+    var emails = (html.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || []).filter(function (e) { return !/\.(png|jpg|gif|svg|webp)$/i.test(e) && !/example\.|sentry|wixpress|noreply|no-reply/i.test(e); });
+    var text = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&rsquo;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+    if (text.length < 600 || /captcha|are you a robot|enable javascript|access denied/i.test(text.slice(0, 2000))) return { ok: false, why: 'the job board blocked the read', emails: uniq_(emails) };
+    return { ok: true, text: text.slice(0, 15000), emails: uniq_(emails) };
+  } catch (e) {
+    return { ok: false, why: 'the page could not be reached' };
+  }
+}
+
+function uniq_(a) { var s = {}; return a.filter(function (x) { x = x.toLowerCase(); if (s[x]) return false; s[x] = 1; return true; }); }
+
+function leadText_(l) {
+  return ['Role: ' + l.role, 'Company: ' + l.company, 'Fit (from the nightly agent): ' + l.fit, 'Pay: ' + (l.pay || 'not listed'), 'Location: ' + l.location,
+    'What the role is: ' + l.what, 'How it could work for her: ' + l.how, 'Agent notes: ' + l.notes, 'Posting link: ' + l.link, 'Date found: ' + l.dateFound].join('\n');
+}
+
+/* Small cache tabs keyed by lead id: AI Reads, Contacts. */
+function cached_(name, id) {
+  var sh = tab_(name, ['Lead ID', 'Updated at', 'JSON']);
+  var n = sh.getLastRow() - 1;
+  if (n < 1) return null;
+  var rows = sh.getRange(2, 1, n, 3).getValues();
+  for (var i = rows.length - 1; i >= 0; i--) {
+    if (cell_(rows[i][0]) === id) { try { return JSON.parse(rows[i][2]); } catch (e) { return null; } }
+  }
+  return null;
+}
+
+function putCache_(name, id, obj) {
+  withLock_(function () {
+    var sh = tab_(name, ['Lead ID', 'Updated at', 'JSON']);
+    var n = sh.getLastRow() - 1;
+    var rows = n > 0 ? sh.getRange(2, 1, n, 1).getValues() : [];
+    var at = 0;
+    for (var i = 0; i < rows.length; i++) if (cell_(rows[i][0]) === id) { at = i + 2; break; }
+    var vals = [[id, "'" + now_(), JSON.stringify(obj)]];
+    if (at) sh.getRange(at, 1, 1, 3).setValues(vals); else sh.getRange(sh.getLastRow() + 1, 1, 1, 3).setValues(vals);
+  });
+}
+
+var READ_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  required: ['fit_score', 'verdict', 'lead_with', 'gaps', 'resume_tweaks', 'outreach_angle', 'interview_questions', 'next_steps', 'caveats'],
+  properties: {
+    fit_score: { type: 'integer', description: '1 to 10' },
+    verdict: { type: 'string', description: 'One line.' },
+    lead_with: { type: 'array', items: { type: 'string' }, description: '3 to 5 things from her background that matter most here.' },
+    gaps: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['gap', 'how_to_address'], properties: { gap: { type: 'string' }, how_to_address: { type: 'string' } } } },
+    resume_tweaks: { type: 'array', items: { type: 'string' } },
+    outreach_angle: { type: 'string', description: '3-4 sentences she can adapt for a cover letter or note.' },
+    interview_questions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['question', 'story'], properties: { question: { type: 'string' }, story: { type: 'string', description: 'Which of her real experiences answers it.' } } } },
+    next_steps: {
+      type: 'object', additionalProperties: false, required: ['posting_check', 'who_to_contact', 'decision', 'why'],
+      properties: {
+        posting_check: { type: 'string' },
+        who_to_contact: { type: 'string' },
+        decision: { type: 'string', enum: ['Apply now', 'Check first, then apply', 'Skip'] },
+        why: { type: 'string' }
+      }
+    },
+    caveats: { type: 'array', items: { type: 'string' }, description: 'Missing pay, unreadable posting, stale post, and so on.' }
+  }
+};
+
+function aiRead_(id, refresh) {
+  if (!refresh) { var hit = cached_(READS_TAB, id); if (hit) return { read: hit, cached: true, aiLeft: aiLeft_() }; }
+  var lead = findLead_(id);
+  spendAi_();
+  var base = baseResume_();
+  var post = fetchPosting_(lead.link);
+  var user = 'JOB (from her tracking sheet):\n' + leadText_(lead) + '\n\n' +
+    (post.ok ? 'POSTING PAGE TEXT (fetched just now):\n' + post.text : 'The posting page could not be read (' + post.why + '). Say so in caveats and work from the sheet details.') +
+    '\n\nHER RESUME:\n' + resumeText_(base) +
+    '\n\nGive her a straight read on this job: fit score 1-10 with a one-line verdict, what to lead with, gaps and risks with honest ways to address each, ' +
+    'resume tweaks for this job, a 3-4 sentence outreach angle, likely interview questions with the story from her resume that answers each, ' +
+    'and next steps (check the posting is still open, who to contact: the agency recruiter for agency posts, and whether to apply now or skip). ' +
+    'Add a caveat when the posting could not be read, or pay or details are missing.';
+  var read = claudeJson_({ system: rules_(), messages: [{ role: 'user', content: user }], schema: READ_SCHEMA, effort: 'medium' });
+  read.fetched = !!post.ok;
+  read.generated = now_();
+  putCache_(READS_TAB, id, read);
+  return { read: read, cached: false, aiLeft: aiLeft_() };
+}
+
+var TAILOR_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['suggestions', 'gaps'],
+  properties: {
+    suggestions: {
+      type: 'array', items: {
+        type: 'object', additionalProperties: false, required: ['section', 'target', 'before', 'after', 'why'],
+        properties: {
+          section: { type: 'string', enum: ['summary', 'skills', 'bullet', 'headline'] },
+          target: { type: 'string', description: 'summary, skills, headline, or a bullet id like b:0:2' },
+          before: { type: 'string' },
+          after: { type: 'string' },
+          why: { type: 'string' }
+        }
+      }
+    },
+    gaps: { type: 'array', items: { type: 'string' } }
+  }
+};
+
+function aiTailor_(id, resume) {
+  var lead = findLead_(id);
+  var r = resume ? cleanResume_(resume) : baseResume_();
+  spendAi_();
+  var user = 'JOB:\n' + leadText_(lead) + '\n\nHER CURRENT RESUME FOR THIS JOB (ids in brackets):\n' + resumeText_(r) +
+    '\n\nSuggest edits that make this resume land for this job. Allowed: rephrase, reorder, and emphasize what is already there; trim weak lines. ' +
+    'Not allowed: new facts, numbers, employers, titles, dates, tools or certifications. Each suggestion edits one thing:\n' +
+    '- section "summary", target "summary": before = the whole current summary, after = the new summary.\n' +
+    '- section "headline", target "headline": the banner line under her name.\n' +
+    '- section "skills", target "skills": before and after are the full skills list joined with " · ", after only reordered (or with a skill dropped).\n' +
+    '- section "bullet", target the bullet id like "b:0:2": before = that bullet exactly as shown (with its "Label: " if it has one), after = the rewrite in the same "Label: text" form.\n' +
+    'Give 4 to 10 suggestions, the most valuable first, each with a one-line why tied to the job. Put anything the job wants that she lacks in gaps.';
+  var out = claudeJson_({ system: rules_(), messages: [{ role: 'user', content: user }], schema: TAILOR_SCHEMA, effort: 'medium' });
+  return { suggestions: out.suggestions || [], gaps: out.gaps || [], aiLeft: aiLeft_() };
+}
+
+var OUTREACH_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['subject', 'body', 'tips'],
+  properties: { subject: { type: 'string' }, body: { type: 'string' }, tips: { type: 'array', items: { type: 'string' } } }
+};
+
+function aiOutreach_(id, contact, kind, note) {
+  var lead = findLead_(id);
+  spendAi_();
+  var base = baseResume_();
+  var H = base.header || {};
+  var kinds = {
+    recruiter: 'a short first note to the recruiter (for agency posts: the agency recruiter, and ask which client it is)',
+    hiring_manager: 'a short first note to the hiring manager or HR leader at the company',
+    follow_up: 'a polite follow-up on an application she already sent, a week or more ago',
+    thank_you: 'a thank-you note after an interview',
+    referral: 'a note to someone at the company asking for a quick chat or a referral'
+  };
+  var user = 'JOB:\n' + leadText_(lead) + '\n\nTO: ' + [contact.name, contact.title, contact.org].filter(String).join(', ') +
+    '\nKIND: ' + (kinds[kind] || kinds.recruiter) + (note ? '\nHER NOTE: ' + String(note).slice(0, 1000) : '') +
+    '\n\nHER RESUME:\n' + resumeText_(base) +
+    '\n\nWrite the email: a specific subject line, and a body of 90-160 words in plain text. Open with why this role, give one or two concrete proof points from her resume, ' +
+    'and end with a clear, easy ask. Greet the person by first name when known, otherwise "Hello". Sign off with:\n' +
+    [H.name, H.phone, H.linkedin].filter(String).join('\n') + '\nAdd up to three short tips (for example what to attach or when to follow up).';
+  var out = claudeJson_({ system: rules_(), messages: [{ role: 'user', content: user }], schema: OUTREACH_SCHEMA, effort: 'low', maxTokens: 6000 });
+  out.aiLeft = aiLeft_();
+  return out;
+}
+
+/* ---------- Finding the person who is hiring ---------- */
+
+function findContacts_(id, refresh) {
+  if (!refresh) { var hit = cached_(CONTACTS_TAB, id); if (hit) return { contacts: hit, cached: true, aiLeft: aiLeft_() }; }
+  var lead = findLead_(id);
+  spendAi_();
+  var post = fetchPosting_(lead.link);
+  var system = rules_() + '\nNow you are researching who to contact about a job. Use web search. Only report professional contact details that are ' +
+    'published for work (company sites, press pages, LinkedIn headlines, agency recruiter pages, the posting itself). Never report personal emails, ' +
+    'personal phone numbers or home addresses. Never present a guessed email as found: mark it as a pattern guess.';
+  var user = 'JOB:\n' + leadText_(lead) +
+    (post.emails && post.emails.length ? '\nEmails that appear on the posting page: ' + post.emails.join(', ') : '') +
+    '\n\nFind the people most likely to read her application: the recruiter (for an agency post, the agency recruiter who handles it), ' +
+    'the talent acquisition or HR lead, and the hiring manager if you can tell. For each person: name, title, organization, a LinkedIn profile URL if you found one, ' +
+    'a work email only if it is published (status "listed") or, if you found the company\'s email format, a guess in that format (status "pattern_guess"), ' +
+    'otherwise status "none", and the URL where you found them. Also give the company\'s email format if you found evidence of it, and 2-4 practical tips ' +
+    '(for example a general careers inbox, or to message on LinkedIn first).\n' +
+    'Do at most 5 searches. End your answer with one JSON object in a ```json block, shaped exactly like:\n' +
+    '{"hiring_org":"","is_agency":false,"agency":"","people":[{"name":"","title":"","org":"","linkedin":"","email":"","email_status":"listed|pattern_guess|none","source":"","why":""}],' +
+    '"email_format":{"pattern":"","domain":"","source":""},"general_inbox":"","tips":[""]}';
+  var found = webJson_(system, user, 5, 3, 'The contact search');
+  found.people = (found.people || []).filter(function (p) { return p && p.name; }).map(function (p) {
+    p.email = String(p.email || '').trim();
+    if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(p.email)) { p.email = ''; p.email_status = 'none'; }
+    if (['listed', 'pattern_guess', 'none'].indexOf(p.email_status) < 0) p.email_status = p.email ? 'pattern_guess' : 'none';
+    return p;
+  });
+  found.posting_emails = post.emails || [];
+  found.generated = now_();
+  putCache_(CONTACTS_TAB, id, found);
+  return { contacts: found, cached: false, aiLeft: aiLeft_() };
+}
+
+function verifyEmail_(email) {
+  var key = prop_('HUNTER_API_KEY');
+  if (!key) throw userErr_('Email checking is not set up (no HUNTER_API_KEY).');
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(String(email || ''))) throw userErr_('That does not look like an email address.');
+  var res = UrlFetchApp.fetch('https://api.hunter.io/v2/email-verifier?email=' + encodeURIComponent(email) + '&api_key=' + encodeURIComponent(key), { muteHttpExceptions: true });
+  if (res.getResponseCode() === 429) throw userErr_('The email checker is busy. Try again in a minute.');
+  if (res.getResponseCode() >= 400) throw userErr_('The email checker could not check that one.');
+  var d = (JSON.parse(res.getContentText()).data) || {};
+  return { email: email, status: d.status || 'unknown', score: d.score == null ? null : d.score };
+}
+
+/* A web-search research call that ends in one JSON object. Server tools may pause a long turn;
+   resend it as is to let the search loop carry on. */
+function webJson_(system, user, searches, fetches, what) {
+  var messages = [{ role: 'user', content: user }];
+  var data;
+  for (var turn = 0; turn < 3; turn++) {
+    data = claude_({
+      system: system, messages: messages, effort: 'low', maxTokens: 12000,
+      tools: [{ type: 'web_search_20260209', name: 'web_search', max_uses: searches }, { type: 'web_fetch_20260209', name: 'web_fetch', max_uses: fetches }]
+    });
+    if (data.stop_reason !== 'pause_turn') break;
+    messages = [messages[0], { role: 'assistant', content: data.content }];
+  }
+  if (data.stop_reason === 'pause_turn') throw userErr_(what + ' ran long. Try again.');
+  var text = textOf_(data);
+  var m = text.match(/```json\s*([\s\S]*?)```/);
+  var raw = m ? m[1] : text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
+  try { return JSON.parse(raw); } catch (e) { throw userErr_(what + ' came back garbled. Try again.'); }
+}
+
+function url_(u) { u = String(u || '').trim(); return /^https?:\/\/\S+$/i.test(u) ? u : ''; }
+function arr_(a) { return Array.isArray(a) ? a : []; }
+function str_(s) { return s == null ? '' : String(s); }
+
+/* ---------- Company read: what it is, what people say about working there ---------- */
+
+function companyRead_(id, refresh) {
+  if (!refresh) { var hit = cached_(COMPANY_TAB, id); if (hit) return { company: hit, cached: true, aiLeft: aiLeft_() }; }
+  var lead = findLead_(id);
+  spendAi_();
+  var system = rules_() + '\nNow you are researching an employer so she can decide whether to apply and prepare. Use web search. ' +
+    'Every claim must come from a page you found; put that page in sources (and in the url field where there is one). If you find nothing on a point, ' +
+    'say "Not found" rather than guessing. Employee reviews: report ratings and recurring themes from Glassdoor, Indeed, Comparably, Reddit or similar, ' +
+    'with the site and link, and say how many reviews or how recent they are when shown. Do not quote reviews at length or name individual reviewers. ' +
+    'If the posting is from a staffing agency and hides the client, research the agency, say the client is unnamed, and do not guess who it is.';
+  var user = 'JOB:\n' + leadText_(lead) +
+    '\n\nResearch the employer: what the company is and does, size, locations, ownership, recent news from the last 12-18 months, ' +
+    'what employees say (ratings and the recurring pros and cons, especially for HR, managers and hospitality staff), any red flags ' +
+    '(lawsuits, wage or labor claims, layoffs, closures, very high turnover, leadership churn), who leads HR or people if public, ' +
+    'the most likely office address for this role, and 3-5 smart questions she could ask in an interview based on what you found.\n' +
+    'Do at most 6 searches. End your answer with one JSON object in a ```json block, shaped exactly like:\n' +
+    '{"company":"","is_agency_post":false,"agency_note":"","overview":"","size":"","locations":"","ownership":"",' +
+    '"likely_office":{"address":"","confidence":"high|medium|low|unknown","source":""},' +
+    '"ratings":[{"site":"","rating":"","reviews":"","url":""}],"employee_themes":{"pros":[""],"cons":[""]},' +
+    '"news":[{"date":"","headline":"","url":""}],"red_flags":[{"issue":"","detail":"","url":""}],' +
+    '"people_team":"","questions_to_ask":[""],"bottom_line":"","sources":[{"title":"","url":""}]}';
+  var c = webJson_(system, user, 6, 3, 'The company research');
+  var lo = c.likely_office || {};
+  var out = {
+    company: str_(c.company) || lead.company,
+    is_agency_post: !!c.is_agency_post,
+    agency_note: str_(c.agency_note),
+    overview: str_(c.overview), size: str_(c.size), locations: str_(c.locations), ownership: str_(c.ownership),
+    likely_office: { address: str_(lo.address), confidence: ['high', 'medium', 'low'].indexOf(lo.confidence) >= 0 ? lo.confidence : 'unknown', source: url_(lo.source) },
+    ratings: arr_(c.ratings).filter(function (x) { return x && x.site; }).map(function (x) { return { site: str_(x.site), rating: str_(x.rating), reviews: str_(x.reviews), url: url_(x.url) }; }),
+    employee_themes: { pros: arr_((c.employee_themes || {}).pros).map(str_).filter(String), cons: arr_((c.employee_themes || {}).cons).map(str_).filter(String) },
+    news: arr_(c.news).filter(function (x) { return x && x.headline; }).map(function (x) { return { date: str_(x.date), headline: str_(x.headline), url: url_(x.url) }; }),
+    red_flags: arr_(c.red_flags).filter(function (x) { return x && x.issue; }).map(function (x) { return { issue: str_(x.issue), detail: str_(x.detail), url: url_(x.url) }; }),
+    people_team: str_(c.people_team),
+    questions_to_ask: arr_(c.questions_to_ask).map(str_).filter(String),
+    bottom_line: str_(c.bottom_line),
+    sources: arr_(c.sources).map(function (x) { return { title: str_(x && x.title), url: url_(x && x.url) }; }).filter(function (x) { return x.url; }),
+    generated: now_()
+  };
+  putCache_(COMPANY_TAB, id, out);
+  return { company: out, cached: false, aiLeft: aiLeft_() };
+}
+
+/* ---------- Commute from home (HOME_ORIGIN), with Apps Script's built-in Maps service ---------- */
+
+// Next weekday at the given Pacific hour and minute, as a Date.
+function nextWeekday_(h, m) {
+  var d = new Date();
+  for (var i = 1; i <= 7; i++) {
+    var c = new Date(d.getTime() + i * 86400000);
+    var dow = Number(Utilities.formatDate(c, TZ, 'u')); // 1 = Monday ... 7 = Sunday
+    if (dow <= 5) {
+      var day = Utilities.formatDate(c, TZ, 'yyyy-MM-dd');
+      var off = Utilities.formatDate(c, TZ, 'XXX'); // e.g. -08:00
+      return new Date(day + 'T' + ('0' + h).slice(-2) + ':' + ('0' + m).slice(-2) + ':00' + off);
+    }
+  }
+  return d;
+}
+
+/* Optional Google Maps Platform key (Script Property MAPS_API_KEY, restricted to the Routes API and
+   Places API (New)). Used server-side only; Alyssa's browser never sees it. Without it, the built-in
+   Apps Script Maps service does the routing. */
+function mapsKey_() { return prop_('MAPS_API_KEY'); }
+
+function routesLeg_(from, to, mode, depart) {
+  var transit = mode === Maps.DirectionFinder.Mode.TRANSIT;
+  var body = { origin: { address: from }, destination: { address: to }, travelMode: transit ? 'TRANSIT' : 'DRIVE', units: 'IMPERIAL' };
+  if (depart) body.departureTime = depart.toISOString();
+  if (!transit) { body.routingPreference = 'TRAFFIC_AWARE_OPTIMAL'; body.trafficModel = 'BEST_GUESS'; }
+  var res = UrlFetchApp.fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true, payload: JSON.stringify(body),
+    headers: { 'X-Goog-Api-Key': mapsKey_(), 'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.description,routes.legs.endLocation' }
+  });
+  if (res.getResponseCode() !== 200) { console.warn('Routes API ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300)); return undefined; }
+  var r = (JSON.parse(res.getContentText()).routes || [])[0];
+  if (!r) return null;
+  return {
+    minutes: Math.round(parseInt(String(r.duration || '0'), 10) / 60),
+    miles: Math.round((r.distanceMeters || 0) / 160.934) / 10,
+    summary: r.description ? 'via ' + r.description : '',
+    polyline: r.polyline && r.polyline.encodedPolyline,
+    endAddress: ''
+  };
+}
+
+/* Finds a named employer's address with Places API (New). Returns null when not confident. */
+function placesFind_(lead) {
+  if (!mapsKey_()) return null;
+  if (/agency|unnamed|confidential|\bvia\b|group \(|hospitality group/i.test(lead.company)) return null;
+  var name = String(lead.company).replace(/\([^)]*\)/g, ' ').trim();
+  var city = String(lead.location || '').replace(/\([^)]*\)/g, ' ').trim();
+  try {
+    var res = UrlFetchApp.fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      payload: JSON.stringify({ textQuery: name + (city ? ', ' + city : '') + ', CA', maxResultCount: 1 }),
+      headers: { 'X-Goog-Api-Key': mapsKey_(), 'X-Goog-FieldMask': 'places.formattedAddress,places.displayName,places.googleMapsUri,places.rating,places.userRatingCount' }
+    });
+    if (res.getResponseCode() !== 200) { console.warn('Places API ' + res.getResponseCode()); return null; }
+    var p = (JSON.parse(res.getContentText()).places || [])[0];
+    if (!p || !p.formattedAddress) return null;
+    return { address: p.formattedAddress, name: p.displayName && p.displayName.text || name, mapsUrl: p.googleMapsUri || '', rating: p.rating || null, ratings: p.userRatingCount || 0 };
+  } catch (e) { return null; }
+}
+
+function leg_(from, to, mode, depart) {
+  if (mapsKey_()) {
+    try { var viaRoutes = routesLeg_(from, to, mode, depart); if (viaRoutes !== undefined) return viaRoutes; } catch (e) { console.warn(e); }
+  }
+  try {
+    var f = Maps.newDirectionFinder().setOrigin(from).setDestination(to).setMode(mode);
+    if (depart) f.setDepart(depart);
+    var r = f.getDirections();
+    if (!r || !r.routes || !r.routes.length) return null;
+    var leg = r.routes[0].legs[0];
+    return {
+      minutes: Math.round(((leg.duration_in_traffic || leg.duration).value) / 60),
+      miles: Math.round(leg.distance.value / 160.934) / 10,
+      summary: r.routes[0].summary || '',
+      polyline: r.routes[0].overview_polyline && r.routes[0].overview_polyline.points,
+      endAddress: leg.end_address
+    };
+  } catch (e) { return null; }
+}
+
+function placeOf_(lead) {
+  var c = cached_(COMPANY_TAB, lead.id);
+  var lo = c && c.likely_office;
+  if (lo && lo.address && (lo.confidence === 'high' || lo.confidence === 'medium')) return { dest: lo.address, source: 'office address from the company read (' + lo.confidence + ' confidence)' };
+  var loc = String(lead.location || '').replace(/\([^)]*\)/g, ' ').replace(/\b(on-?site|hybrid|remote|flexible)\b/gi, ' ').replace(/\s+/g, ' ').replace(/[,\s]+$/, '').trim();
+  if (!loc) return null;
+  if (!/\bCA\b|California/i.test(loc)) loc += ', CA';
+  return { dest: loc, source: 'city in the listing (no street address yet; run the company read to sharpen it)' };
+}
+
+function commute_(id, refresh) {
+  var lead = findLead_(id);
+  var home = prop_('HOME_ORIGIN');
+  if (!home) throw userErr_('Commutes are not set up yet (no HOME_ORIGIN in Script Properties).');
+  if (/\bremote\b/i.test(lead.location) && !/on-?site|hybrid/i.test(lead.location)) return { commute: { remote: true } };
+  var c = refresh ? null : cached_(COMMUTE_TAB, id);
+  var place = placeOf_(lead);
+  if (!place) throw userErr_('This listing has no location to map.');
+  var gp = null;
+  if (/^city in the listing/.test(place.source) && mapsKey_()) {
+    gp = (c && c.place && !refresh) ? c.place : placesFind_(lead);
+    if (gp) place = { dest: gp.address, source: 'Google Places match for "' + gp.name + '" (check it is the right location)' };
+  }
+  if (!c || c.dest !== place.dest) {
+    var am = leg_(home, place.dest, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(8, 30));
+    if (!am) throw userErr_('Google Maps could not find a route to "' + place.dest + '".');
+    var pm = leg_(place.dest, home, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(17, 30));
+    var off = leg_(home, place.dest, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(11, 0));
+    var transit = leg_(home, place.dest, Maps.DirectionFinder.Mode.TRANSIT, nextWeekday_(8, 0));
+    c = {
+      dest: place.dest, destLabel: am.endAddress || place.dest, destSource: place.source,
+      miles: am.miles, route: am.summary,
+      driveAm: am.minutes, drivePm: pm ? pm.minutes : null, driveOff: off ? off.minutes : null,
+      transit: transit ? transit.minutes : null,
+      polyline: am.polyline || '',
+      place: gp,
+      engine: mapsKey_() ? 'Google Maps Platform (Routes API)' : 'Google Maps',
+      generated: now_()
+    };
+    putCache_(COMMUTE_TAB, id, c);
+  }
+  var out = JSON.parse(JSON.stringify(c));
+  out.homeLabel = String(home).split(',')[0];
+  out.directions = 'https://www.google.com/maps/dir/?api=1&origin=' + encodeURIComponent(home) + '&destination=' + encodeURIComponent(c.destLabel) + '&travelmode=driving';
+  try {
+    var map = Maps.newStaticMap().setSize(640, 360).setMapType(Maps.StaticMap.Type.ROADMAP)
+      .setMarkerStyle(Maps.StaticMap.MarkerSize.MID, '0x5F8D8B', 'H').addMarker(home)
+      .setMarkerStyle(Maps.StaticMap.MarkerSize.MID, '0xC0503E', 'J').addMarker(c.destLabel);
+    if (c.polyline) map.setPathStyle(5, '0x12343FCC', null).addPath(c.polyline);
+    out.map = 'data:image/png;base64,' + Utilities.base64Encode(map.getBlob().getBytes());
+  } catch (e) { out.map = ''; }
+  return { commute: out };
+}
+
+/* ---------- Outreach log and the Gmail hand-off ---------- */
+
+function logOutreach_(r) {
+  if (!r.id) throw userErr_('Which job was this for?');
+  var sh = tab_(OUTREACH_TAB, ['Lead ID', 'Date', 'To', 'Subject', 'Kind', 'Via']);
+  sh.appendRow([r.id, "'" + now_(), String(r.to || '').slice(0, 300), String(r.subject || '').slice(0, 300), String(r.kind || ''), String(r.via || '')]);
+  return { items: listOutreach_(r.id) };
+}
+
+function listOutreach_(id) {
+  var sh = tab_(OUTREACH_TAB, ['Lead ID', 'Date', 'To', 'Subject', 'Kind', 'Via']);
+  var n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  return sh.getRange(2, 1, n, 6).getValues().filter(function (row) { return !id || cell_(row[0]) === id; })
+    .map(function (row) { return { id: cell_(row[0]), date: cell_(row[1]), to: cell_(row[2]), subject: cell_(row[3]), kind: cell_(row[4]), via: cell_(row[5]) }; });
+}
+
+/* The page stashes a draft here for 15 minutes; the drafter (running as Alyssa, in her Gmail)
+   takes it once by its random id and saves it to her Drafts. */
+function stashDraft_(r) {
+  var d = { to: String(r.to || '').slice(0, 500), subject: String(r.subject || '').slice(0, 500), body: String(r.body || '').slice(0, 20000) };
+  if (!d.subject && !d.body) throw userErr_('There is nothing to save yet.');
+  var key = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  CacheService.getScriptCache().put('draft_' + key, JSON.stringify(d), 900);
+  return { draftId: key };
+}
+
+function takeDraft_(id) {
+  if (!/^[a-f0-9]{64}$/.test(String(id || ''))) return { ok: false, error: 'That draft link is not valid.' };
+  var cache = CacheService.getScriptCache();
+  var d = cache.get('draft_' + id);
+  if (!d) return { ok: false, error: 'That draft expired. Go back to the portal and press "Save to Gmail drafts" again.' };
+  cache.remove('draft_' + id);
+  return { ok: true, draft: JSON.parse(d) };
+}
+
+/* Run once from the editor to check the setup (it logs counts, never the values). */
+function selfTest() {
+  console.log('SHEET_ID set: ' + !!prop_('SHEET_ID') + ', PASSCODE set: ' + !!prop_('PASSCODE') + ', ANTHROPIC_API_KEY set: ' + !!prop_('ANTHROPIC_API_KEY'));
+  var leads = readLeads_();
+  console.log('Leads read: ' + leads.length + ' (with links: ' + leads.filter(function (l) { return l.link; }).length + ')');
+  var r = baseResume_();
+  console.log('Base resume: ' + r.experience.length + ' roles, ' + r.skills.length + ' skills, summary ' + (r.summary ? 'yes' : 'missing'));
+}
