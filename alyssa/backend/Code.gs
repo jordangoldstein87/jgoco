@@ -1175,8 +1175,8 @@ function takeDraft_(id) {
 
 /* Run once from the editor to check the setup (it logs counts, never the values). */
 /* ---------- Pre-research: every lead researched ahead of time, so the portal opens instantly ----------
-   warmAll() skips anything already saved and stops before Apps Script's 6-minute limit; run it again
-   (or let the trigger from installWarm() run it every 10 minutes) until the log says nothing is left.
+   warmAll() skips anything already saved and stops before Apps Script's 6-minute limit; run it from
+   the editor again until the log says nothing is left.
    A step that fails is not retried until the next day. */
 function warmAll() {
   var start = Date.now(), done = [], left = 0;
@@ -1208,14 +1208,6 @@ function warmAll() {
   }
   console.log('Pre-researched ' + done.length + ' steps this run. ' + (left ? left + ' steps left: run again.' : 'Nothing left to do.') +
     (Object.keys(failed).length ? ' Failed today (retried tomorrow): ' + Object.keys(failed).join(', ') : ''));
-}
-
-/* Run once from the editor: pre-research every 10 minutes, so new leads from the nightly search are ready
-   before she opens them. A run with nothing to do takes a few seconds. */
-function installWarm() {
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'warmAll') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('warmAll').timeBased().everyMinutes(10).create();
-  console.log('Pre-research will run every 10 minutes.');
 }
 
 function selfTest() {
