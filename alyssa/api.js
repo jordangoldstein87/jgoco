@@ -4,7 +4,7 @@ window.AK = window.AK || {};
 
 AK.config = {
   // The main backend's web app URL, ending in /exec (SETUP.md, step 5).
-  api: "",
+  api: "https://script.google.com/macros/s/AKfycbxkkbJXsiGrotwZE2hgBGrBxKo4VAdN0lLsqMKTOi6cWO9VtpBLnq7DnktQSsQWqab7ng/exec",
   // Optional: the Gmail drafter's web app URL, ending in /exec (SETUP.md, step 8).
   drafter: ""
 };
