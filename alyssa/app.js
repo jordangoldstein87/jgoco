@@ -12,7 +12,8 @@
     job: {},        // per lead: { read, company, contacts, outreach, commute, peeked, busy:{}, err:{} }
     compose: {},    // per lead: { kind, to, subject, body, tips }
     base: null, baseDraft: null, baseDirty: false,
-    tail: {}, tailIndex: {}, rmode: "base", rlead: "", sugg: {}
+    tail: {}, tailIndex: {}, rmode: "base", rlead: "", sugg: {},
+    scan: {}        // "Find new jobs now": { busy, msg }
   };
 
   /* ---------- small helpers ---------- */
@@ -163,7 +164,10 @@
     const range = paid.length ? k(Math.min.apply(null, paid.map((p) => p.lo))) + "–" + k(Math.max.apply(null, paid.map((p) => p.hi))) : "";
     let h = '<div class="lists" role="tablist">' + [["main", "Main list", S.leads.length - nLow], ["low", "Under $90K", nLow]].map(([v, t, n]) =>
       '<button role="tab" aria-selected="' + (S.f.list === v) + '" data-list="' + v + '">' + t + " <span>" + n + "</span></button>").join("") + "</div>";
-    h += '<p class="sum"><b>' + L.length + " jobs</b>" + (wk ? " · " + wk + " new since yesterday" : "") + (range ? " · pay " + range : "") + "</p>";
+    h += '<div class="scan"><p class="sum"><b>' + L.length + " jobs</b>" + (wk ? " · " + wk + " new since yesterday" : "") + (range ? " · pay " + range : "") + "</p>" +
+      (S.scan.busy ? '<span class="mut sm"><span class="spin"></span> Searching job boards for new openings. This takes 1–3 minutes, and you can keep browsing.</span>'
+        : '<button class="btn sm" id="scanGo">Find new jobs now</button>') + "</div>" +
+      '<p class="mut sm scanmsg">' + esc(S.scan.msg || "New jobs are also added every evening around 5:46 PM.") + "</p>";
     h += '<div class="bar"><input type="search" id="q" placeholder="Search jobs" value="' + esc(S.f.q) + '" aria-label="Search">' +
       '<select id="fFit" aria-label="Fit"><option value="">Any fit</option>' + FITS.map((f) => '<option value="' + f + '">' + f + "</option>").join("") + "</select>" +
       '<select id="sort" aria-label="Sort"><option value="date">Newest</option><option value="pay">Highest pay</option><option value="fit">Best fit</option></select>' +
@@ -176,7 +180,24 @@
     $("#q").oninput = (e) => { S.f.q = e.target.value; drawList(); };
     $("#sort").onchange = (e) => { S.f.sort = e.target.value; drawList(); };
     const nb = $("#fNew"); if (nb) nb.onclick = () => { S.f.newOnly = !S.f.newOnly; viewJobs(); };
+    const sg = $("#scanGo"); if (sg) sg.onclick = scanJobs;
     drawList();
+  }
+
+  /* Runs the same search as the nightly one, now, and adds what it finds to the list. */
+  async function scanJobs() {
+    S.scan = { busy: true }; viewJobs();
+    const r = await call("jobs.scan");
+    const onJobs = () => !location.hash || location.hash === "#jobs";
+    if (!r.ok) { S.scan = { msg: r.error }; toast(r.error, 6000); if (onJobs()) viewJobs(); return; }
+    S.leads = (r.leads || []).filter((l) => l && l.id);
+    const add = r.added || [], low = add.filter((a) => a.list === "low").length;
+    const msg = !add.length ? "No new jobs this time. Everything it found is already in your list."
+      : "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") + ": " + add.map((a) => a.role + " at " + a.company).join("; ") + "." + (low ? " " + low + " of them went to the Under $90K list." : "");
+    S.scan = { msg };
+    toast(add.length ? "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") : "No new jobs this time", 5000);
+    if (add.length && add.every((a) => a.list === "low")) S.f.list = "low";
+    if (onJobs()) viewJobs();
   }
 
   const inList = () => S.leads.filter((l) => (l.list === "low" ? "low" : "main") === S.f.list);
@@ -223,8 +244,10 @@
     h += '<section class="card sec"><h2>The role</h2>' + (what.length ? bul(what, 4) : '<p class="mut sm">No description in the Sheet.</p>') +
       (what.length > 4 || l.notes ? pop("More about the role", (what.length > 4 ? bul(what.slice(4)) : "") + (l.notes ? '<p class="sm">' + esc(l.notes) + "</p>" : "")) : "") +
       '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
-      '<a class="btn o sm" href="#resume/' + encodeURIComponent(id) + '">' + (S.tailIndex[id] ? "Open my tailored resume" : "Tailor my resume for this job") + "</a></div></section>";
+      '<a class="btn o sm" data-rmode="tailor" href="#resume/' + encodeURIComponent(id) + '">' + (S.tailIndex[id] ? "Open my tailored resume" : "Tailor my resume for this job") + "</a>" +
+      (S.tailIndex[id] ? '<a class="btn sm" data-rmode="page" href="#resume/' + encodeURIComponent(id) + '">Edit my resume as a PDF</a>' : "") + "</div></section>";
     $("#view").innerHTML = h;
+    $$("[data-rmode]").forEach((a) => (a.onclick = () => openResume(id, a.dataset.rmode === "page")));
     drawHero(id); drawRead(id); drawCompany(id); drawReach(id);
     if (!j.peeked && !j.busy.peek) {
       j.busy.peek = true; drawRead(id); drawCompany(id); drawReach(id);
@@ -619,7 +642,7 @@
   function drawStudio() {
     const m = S.rmode;
     let h = '<div class="row" style="margin-bottom:12px"><h1 style="font-size:28px;margin-right:auto">Resume studio</h1></div>' +
-      '<div class="rtabs seg" role="tablist">' + [["base", "Base resume"], ["tailor", "Tailor for a job"], ["compare", "Base vs tailored"], ["export", "Preview & export"]].map(([k2, t]) =>
+      '<div class="rtabs seg" role="tablist">' + [["base", "Base resume"], ["tailor", "Tailor for a job"], ["compare", "Base vs tailored"], ["export", "Edit as PDF & export"]].map(([k2, t]) =>
         '<button role="tab" data-m="' + k2 + '" class="' + (m === k2 ? "on" : "") + '" aria-selected="' + (m === k2) + '">' + t + "</button>").join("") + "</div><div id=\"studio\"></div>";
     $("#view").innerHTML = h;
     $$(".rtabs button").forEach((b) => (b.onclick = () => { S.rmode = b.dataset.m; drawStudio(); }));
@@ -675,7 +698,7 @@
     }
     h += "</div>";
     h += '<div class="card sec"><h2>Your tailored copy</h2><div id="ed"></div><div class="row savebar">' +
-      '<button class="btn" id="tSave">Save this version</button><button class="btn o" id="tCompare">Compare with base</button><button class="btn o" id="tExport">Preview & export</button></div></div>';
+      '<button class="btn" id="tSave">Save this version</button><button class="btn o" id="tCompare">Compare with base</button><button class="btn o" id="tExport">Edit it as a PDF</button></div></div>';
     el.innerHTML = h;
     bindLead();
     AK.R.editor($("#ed"), t.resume, (r) => { t.resume = r; t.dirty = true; });
@@ -702,7 +725,7 @@
       toast("Saved version " + t.version); drawTailor();
     };
     $("#tCompare").onclick = () => { S.rmode = "compare"; drawStudio(); };
-    $("#tExport").onclick = () => { S.rmode = "export"; S.exportWhich = id; drawStudio(); };
+    $("#tExport").onclick = () => { S.rmode = "export"; S.exportWhich = id; S.pageEdit = true; drawStudio(); };
   }
 
   // A skills reorder reads better as the new numbered order, with moved skills marked.
@@ -731,21 +754,39 @@
     bindLead();
   }
 
+  // From a job page: straight to the tailored copy, or to editing it on the page.
+  function openResume(id, page) {
+    if (page) { S.rmode = "export"; S.exportWhich = id; S.pageEdit = true; }
+    else S.rmode = "tailor";
+  }
+
   function drawExport() {
     const el = $("#studio");
     const which = S.exportWhich !== undefined ? S.exportWhich : S.rlead && S.tail[S.rlead] ? S.rlead : "";
     S.exportWhich = which;
+    const t = which && S.tail[which];
     const opts = '<option value="">Base resume</option>' + Object.keys(S.tail).filter((id) => lead(id)).map((id) => '<option value="' + esc(id) + '"' + (id === which ? " selected" : "") + ">Tailored: " + esc(lead(id).role + " · " + lead(id).company) + (S.tail[id].dirty ? " (unsaved)" : "") + "</option>").join("");
-    const r = which && S.tail[which] ? S.tail[which].resume : S.baseDraft || S.base;
+    const cur = () => (t ? t.resume : S.baseDraft || S.base);
+    const isDirty = () => (t ? t.dirty : S.baseDirty);
+    const ed = !!S.pageEdit;
     el.innerHTML = '<div class="card"><div class="kv"><div><label class="f" for="xWhich">Version</label><select id="xWhich">' + opts + "</select></div>" +
-      '<div class="row" style="align-items:flex-end"><button class="btn" id="xPrint">Print / Save as PDF</button><button class="btn o" id="xText">Copy as plain text</button></div></div>' +
-      '<p class="mut sm" style="margin-top:10px">In the print window, choose <b style="font-weight:500">Save as PDF</b>, paper size <b style="font-weight:500">Letter</b>, and turn off <b style="font-weight:500">Headers and footers</b>. Keep <b style="font-weight:500">Background graphics</b> on so the colored bands print. On iPhone: Share → Print, then pinch out on the preview to save a PDF.</p></div>' +
-      '<div class="paper sec" id="paper"><div id="pv"></div></div>';
-    $("#pv").innerHTML = AK.R.printHTML(r);
-    fitPaper();
+      '<div class="row" style="align-items:flex-end"><button class="btn' + (ed ? " o" : "") + '" id="xEdit">' + (ed ? "Done editing" : "Edit on the page") + '</button><button class="btn' + (ed ? "" : " o") + '" id="xPrint">Print / Save as PDF</button><button class="btn o" id="xText">Copy as plain text</button></div></div>' +
+      (ed ? '<div class="pebar"><button class="btn" id="xSave">' + (t ? "Save this version" : "Save base resume") + '</button><span class="mut sm" id="xState">' + (isDirty() ? "Unsaved changes" : "") + "</span></div>" +
+        '<p class="mut sm" style="margin-top:8px">Click any line on the page and type. <b style="font-weight:500">Enter</b> starts a new bullet, <b style="font-weight:500">Backspace</b> on an empty bullet removes it, and the red ✕ beside a line removes it too. The red dashed line shows about where page 2 starts.' +
+        (t ? "" : " You are editing your base resume, which every new tailored copy starts from.") + "</p>"
+        : '<p class="mut sm" style="margin-top:10px">In the print window, choose <b style="font-weight:500">Save as PDF</b>, paper size <b style="font-weight:500">Letter</b>, and turn off <b style="font-weight:500">Headers and footers</b>. Keep <b style="font-weight:500">Background graphics</b> on so the colored bands print. On iPhone: Share → Print, then pinch out on the preview to save a PDF.</p>') +
+      '</div><div class="paper sec" id="paper"><div id="pv"></div></div>';
+    const refit = () => { fitPaper(); if (ed) pageLines(); };
+    if (ed) AK.R.pageEditor($("#pv"), cur(), (nr) => {
+      if (t) { t.resume = nr; t.dirty = true; } else { S.baseDraft = nr; S.baseDirty = true; }
+      $("#xState").textContent = "Unsaved changes"; refit();
+    }, refit);
+    else { $("#pv").innerHTML = AK.R.printHTML(cur()); refit(); }
     $("#xWhich").onchange = (e) => { S.exportWhich = e.target.value; drawExport(); };
-    $("#xText").onclick = () => copy(AK.R.text(r), "Plain-text resume");
+    $("#xEdit").onclick = () => { S.pageEdit = !ed; drawExport(); };
+    $("#xText").onclick = () => copy(AK.R.text(cur()), "Plain-text resume");
     $("#xPrint").onclick = () => {
+      const r = cur();
       $("#printRoot").innerHTML = AK.R.printHTML(r);
       const old = document.title, l = which && lead(which);
       document.title = ((r.header && r.header.name) || "Resume") + " Resume" + (l ? " - " + searchName(l.company) : "");
@@ -754,6 +795,35 @@
       window.print();
       setTimeout(done, 1500);
     };
+    const sv = $("#xSave");
+    if (sv) sv.onclick = async () => {
+      if (!isDirty()) { toast("No changes to save."); return; }
+      if (!t && !confirm("Save these changes to your base resume in the Sheet?")) return;
+      sv.disabled = true; sv.innerHTML = '<span class="spin"></span> Saving';
+      const r = t ? await call("resume.save", { leadId: which, resume: t.resume }) : await call("resume.save", { base: true, resume: S.baseDraft });
+      sv.disabled = false; sv.textContent = t ? "Save this version" : "Save base resume";
+      if (!r.ok) { toast(r.error); return; }
+      if (t) {
+        Object.assign(t, { version: r.tailored.version, updated: r.tailored.updated, dirty: false });
+        S.tailIndex[which] = { version: t.version, updated: t.updated };
+        toast("Saved version " + t.version);
+      } else {
+        S.base = AK.R.normalize(r.base || S.baseDraft); S.baseDraft = AK.R.clone(S.base); S.baseDirty = false;
+        toast("Base resume saved");
+      }
+      $("#xState").textContent = "Saved";
+    };
+  }
+
+  // Dashed lines where printed pages break, roughly: Letter paper less the print margins.
+  function pageLines() {
+    const rz = $("#pv .rz"); if (!rz) return;
+    $$(".pe-pg", rz).forEach((x) => x.remove());
+    const IN = 96, first = 0.35 * IN, page = 10.3 * IN;
+    for (let n = 2, y = first + page; y < rz.offsetHeight - 8; n++, y += page) {
+      const d = document.createElement("div"); d.className = "pe-pg"; d.style.top = y + "px";
+      d.innerHTML = "<span>Page " + n + " starts about here</span>"; rz.appendChild(d);
+    }
   }
 
   function fitPaper() {

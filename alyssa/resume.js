@@ -50,27 +50,103 @@ AK.R = (function () {
   }
 
   /* ---------- the printed resume (matches her PDF layout) ---------- */
-  function printHTML(r) {
+  function printHTML(r, edit) {
     r = normalize(r);
     const H = r.header;
-    const name = esc(String(H.name || "Your name").toUpperCase()) + (H.credentials ? ", " + esc(H.credentials) : "");
-    const contact = [H.location, H.email, H.phone, H.linkedin].filter(Boolean).map((x) => "<span>" + esc(x) + "</span>").join("");
+    // In edit mode each piece of text is its own editable field, tied to its path in the resume (data-p).
+    const F = (p, v, ph, tag) => edit
+      ? "<" + (tag || "span") + ' class="ce" contenteditable="true" spellcheck="true" data-p="' + p + '" data-ph="' + esc(ph || "") + '">' + esc(v) + "</" + (tag || "span") + ">"
+      : esc(v);
+    const X = (list, i, what) => edit ? '<button type="button" class="pe-x" contenteditable="false" data-x="' + list + '" data-i="' + i + '" title="Remove this ' + what + '" aria-label="Remove this ' + what + '">✕</button>' : "";
+    const ADD = (list, what) => edit ? '<button type="button" class="pe-add" contenteditable="false" data-add="' + list + '">+ ' + what + "</button>" : "";
+    const name = edit ? '<span class="ce" contenteditable="true" data-p="header.name" data-ph="Your name" style="text-transform:uppercase">' + esc(H.name || "") + "</span>" +
+        ", " + F("header.credentials", H.credentials || "", "Credentials")
+      : esc(String(H.name || "Your name").toUpperCase()) + (H.credentials ? ", " + esc(H.credentials) : "");
+    const cts = [["location", "City"], ["email", "Email"], ["phone", "Phone"], ["linkedin", "LinkedIn"]].filter(([k]) => edit || H[k]);
+    const contact = cts.map(([k, ph]) => "<span>" + F("header." + k, H[k] || "", ph) + "</span>").join("");
     const head = '<div class="band"><div class="nm">' + name + '</div><div class="ct">' + contact + "</div></div>" +
-      (H.headline ? '<div class="tag2">' + esc(H.headline) + "</div>" : '<div style="height:8pt"></div>');
+      (H.headline || edit ? '<div class="tag2">' + F("header.headline", H.headline || "", "Banner line, e.g. PEOPLE OPERATIONS | TRAINING") + "</div>" : '<div style="height:8pt"></div>');
     const secs = [];
-    if (r.summary) secs.push('<div class="hs">Summary statement</div>' + r.summary.split("\n").filter(Boolean).map((p) => "<p>" + esc(p) + "</p>").join(""));
-    if (r.skills.length) secs.push('<div class="hs">Areas of expertise</div><div class="sk">' + r.skills.map((s) => "<div>" + esc(s) + "</div>").join("") + "</div>");
-    if (r.experience.length) secs.push('<div class="hs">Professional experience</div>' + r.experience.map((x) => {
-      const meta = [x.org, x.meta].filter(Boolean).map(esc).join(" &nbsp;|&nbsp; ");
-      return '<div class="rl"><b>' + esc(x.title) + "</b>" + (meta ? ", " + meta : "") + "</div>" +
-        (x.bullets.length ? "<ul>" + x.bullets.map((b) => { const s = split(b); return "<li>" + (s.label ? "<b>" + esc(s.label) + ":</b> " : "") + esc(s.text) + "</li>"; }).join("") + "</ul>" : "");
+    if (r.summary || edit) secs.push('<div class="hs">Summary statement</div>' + (edit ? F("summary", r.summary, "A few sentences about you", "p") : r.summary.split("\n").filter(Boolean).map((p) => "<p>" + esc(p) + "</p>").join("")));
+    if (r.skills.length || edit) secs.push('<div class="hs">Areas of expertise</div><div class="sk">' + r.skills.map((s, i) => '<div class="pe-it">' + F("skills." + i, s, "Skill") + X("skills", i, "skill") + "</div>").join("") + "</div>" + ADD("skills", "Add a skill"));
+    if (r.experience.length || edit) secs.push('<div class="hs">Professional experience</div>' + r.experience.map((x, i) => {
+      const P = "experience." + i;
+      const meta = edit ? F(P + ".org", x.org, "Employer") + " &nbsp;|&nbsp; " + F(P + ".meta", x.meta, "Location | Dates")
+        : [x.org, x.meta].filter(Boolean).map(esc).join(" &nbsp;|&nbsp; ");
+      return '<div class="rl pe-it"><b>' + F(P + ".title", x.title, "Title") + "</b>" + (meta ? ", " + meta : "") + X("experience", i, "role") + "</div>" +
+        (x.bullets.length ? "<ul>" + x.bullets.map((b, j) => {
+          const s = split(b), Q = P + ".bullets." + j;
+          if (!edit) return "<li>" + (s.label ? "<b>" + esc(s.label) + ":</b> " : "") + esc(s.text) + "</li>";
+          // A lead-in kept inside the text ("Onboarding: Built…") is edited as one line, so saving keeps its shape.
+          return '<li class="pe-it">' + (b.label ? "<b>" + F(Q + ".label", b.label, "Lead-in") + ":</b> " : "") + F(Q + ".text", b.text, "What you did and what changed") + X(P + ".bullets", j, "bullet") + "</li>";
+        }).join("") + "</ul>" : "") + ADD(P + ".bullets", "Add a bullet");
     }).join(""));
     [["Education", "education"], ["Certifications", "certifications"], ["Awards", "awards"]].forEach(([t, k]) => {
-      if (r[k].length) secs.push('<div class="hs">' + t + "</div>" + r[k].map((o) => '<div class="ent">' + [o.item && "<b>" + esc(o.item) + "</b>", o.detail && "<i>" + esc(o.detail) + "</i>", o.content && esc(o.content)].filter(Boolean).join(", ") + "</div>").join(""));
+      if (r[k].length || edit) secs.push('<div class="hs">' + t + "</div>" + r[k].map((o, i) => '<div class="ent pe-it">' + (edit
+        ? "<b>" + F(k + "." + i + ".item", o.item, "Name") + "</b>, <i>" + F(k + "." + i + ".detail", o.detail, "Where / who") + "</i>, " + F(k + "." + i + ".content", o.content, "When") + X(k, i, "line")
+        : [o.item && "<b>" + esc(o.item) + "</b>", o.detail && "<i>" + esc(o.detail) + "</i>", o.content && esc(o.content)].filter(Boolean).join(", ")) + "</div>").join("") + ADD(k, "Add"));
     });
     const body = secs.map((s, i) => '<div class="' + (i < secs.length - 1 ? "rule" : "") + '">' + s + "</div>").join("");
     // A table header repeats on every printed page, like the band on page 2 of her PDF.
-    return '<div class="rz"><table class="pg"><thead><tr><td>' + head + "</td></tr></thead><tbody><tr><td>" + body + "</td></tr></tbody></table></div>";
+    return '<div class="rz' + (edit ? " pe" : "") + '"><table class="pg"><thead><tr><td>' + head + "</td></tr></thead><tbody><tr><td>" + body + "</td></tr></tbody></table></div>";
+  }
+
+  /* ---------- edit right on the page ----------
+     Mounts the printed layout on el with every line editable. Enter in a bullet or skill starts a new one;
+     Backspace in an empty one removes it. onChange(newR) after every edit; onDraw() after each redraw. */
+  function pageEditor(el, r, onChange, onDraw) {
+    let cur = normalize(r);
+    const draw = (focusP, atEnd) => {
+      el.innerHTML = printHTML(cur, true);
+      if (onDraw) onDraw();
+      if (focusP) { const f = el.querySelector('[data-p="' + focusP + '"]'); if (f) { f.focus(); caret(f, atEnd); } }
+    };
+    const caret = (f, atEnd) => { const s = window.getSelection(), g = document.createRange(); g.selectNodeContents(f); g.collapse(!atEnd); s.removeAllRanges(); s.addRange(g); };
+    const val = (f) => { const t = f.innerText.replace(/\u00a0/g, " "); return f.dataset.p === "summary" ? t.replace(/\n+$/, "") : t.replace(/\n/g, " ").trim(); };
+    const changed = () => onChange(clone(cur));
+    const listOf = (p) => { const m = p.match(/^(skills|education|certifications|awards|experience\.\d+\.bullets)\.(\d+)/); return m ? { list: m[1], i: +m[2] } : null; };
+    const blank = (list) => list === "skills" ? "" : /bullets$/.test(list) ? { label: "", text: "" } : { item: "", detail: "", content: "" };
+    const firstField = (list, i) => list === "skills" ? "skills." + i : /bullets$/.test(list) ? list + "." + i + ".text" : list + "." + i + ".item";
+    draw();
+    el.oninput = (e) => { const f = e.target.closest("[data-p]"); if (!f) return; set(cur, f.dataset.p, val(f)); changed(); };
+    el.onkeydown = (e) => {
+      const f = e.target.closest("[data-p]"); if (!f) return;
+      const p = f.dataset.p, at = listOf(p);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") { e.preventDefault(); const sel = window.getSelection(), g = document.createRange(); g.selectNodeContents(f); sel.removeAllRanges(); sel.addRange(g); return; }
+      if (e.key === "Enter" && !e.shiftKey) {
+        if (p === "summary") return; // new paragraph
+        e.preventDefault();
+        if (at && /\.text$|^skills\.\d+$|\.item$/.test(p)) {
+          get(cur, at.list).splice(at.i + 1, 0, blank(at.list)); changed(); draw(firstField(at.list, at.i + 1));
+        } else f.blur();
+      } else if (e.key === "Backspace" && at && !f.innerText.trim()) {
+        const item = get(cur, at.list)[at.i];
+        const empty = typeof item === "string" ? !item.trim() : !Object.values(item).some((v) => String(v || "").trim());
+        if (!empty) return;
+        e.preventDefault();
+        get(cur, at.list).splice(at.i, 1); changed();
+        draw(at.i > 0 ? firstField(at.list, at.i - 1) : "", true);
+      }
+    };
+    // Pasted text comes in plain, so the page keeps its own fonts.
+    el.onpaste = (e) => {
+      if (!e.target.closest("[data-p]")) return;
+      e.preventDefault();
+      const t = (e.clipboardData || window.clipboardData).getData("text/plain");
+      document.execCommand("insertText", false, t);
+    };
+    el.onclick = (e) => {
+      const x = e.target.closest("[data-x]"), a = e.target.closest("[data-add]");
+      if (x) {
+        const list = get(cur, x.dataset.x), i = +x.dataset.i, it = list[i];
+        const what = typeof it === "string" ? it : (it.title || it.item || it.label || it.text || "");
+        if (String(what).trim() && !confirm("Remove \"" + String(what).slice(0, 60) + "\"?")) return;
+        list.splice(i, 1); changed(); draw();
+      } else if (a) {
+        const list = get(cur, a.dataset.add); list.push(blank(a.dataset.add)); changed(); draw(firstField(a.dataset.add, list.length - 1));
+      }
+    };
+    return { get: () => clone(cur) };
   }
 
   /* ---------- word diff ---------- */
@@ -214,5 +290,5 @@ AK.R = (function () {
     return '<div class="cmp"><div class="card col"><div class="kick">Base</div>' + col(base, tail, false) + '</div><div class="card col"><div class="kick">Tailored (changes highlighted)</div>' + col(tail, base, true) + "</div></div>";
   }
 
-  return { esc, clone, normalize, text, printHTML, diff, apply, currentOf, newNumbers, editor, compareHTML, bulletStr };
+  return { esc, clone, normalize, text, printHTML, pageEditor, diff, apply, currentOf, newNumbers, editor, compareHTML, bulletStr };
 })();

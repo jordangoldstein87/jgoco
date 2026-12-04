@@ -105,6 +105,8 @@ Copy `site/alyssa/` into `dist/alyssa/` (or run `build-dist.sh`), review the bra
 ## Good to know
 
 - **Opening a job researches it.** The first time a job is opened the portal runs the AI read, company research, contact search and the Apollo look-up together: up to 3 AI requests and up to 2 Apollo credits (one per company domain looked up, cached after that). Everything is cached in the Sheet, so opening it again is free. **Search again** or **Refresh** spends one more.
+- **Find new jobs now** (top of the Jobs page) runs the same kind of search as the nightly scan, on demand: one AI request with up to 8 web searches, about 1–3 minutes. New jobs are added to the end of the Leads tab (or the Under 90K tab when the listed pay tops out under about $90K) in the same A–L layout, never changing existing rows. It can run once every 20 minutes.
+- **Edit as PDF.** In the Resume studio, "Edit as PDF & export" shows the printed page with every line editable: click and type, Enter for a new bullet, Backspace on an empty one or the red ✕ to remove a line. "Save this version" keeps the tailored copy; Print / Save as PDF prints exactly what is on the page.
 - **AI calls** use `claude-sonnet-5-5`.
 - **Company research** uses Claude's web search. Glassdoor blocks scraping, so ratings and themes come from pages the search can read, with links. The portal also gives one-tap links to Glassdoor, Indeed, Reddit and news.
 - **Contact search** reports only published work contacts. Guessed emails are labeled **Pattern guess: verify**.
