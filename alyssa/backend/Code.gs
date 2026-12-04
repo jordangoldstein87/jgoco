@@ -1303,6 +1303,12 @@ function warmAll() {
     (Object.keys(failed).length ? ' Failed today (retried tomorrow): ' + Object.keys(failed).join(', ') : ''));
 }
 
+/* Run from the editor: the same search as the portal's "Find new jobs now" button. */
+function scanNow() {
+  var r = scanJobs_();
+  console.log(r.added.length ? 'Added ' + r.added.length + ': ' + r.added.map(function (a) { return a.role + ' at ' + a.company + (a.list === 'low' ? ' (Under 90K)' : ''); }).join('; ') : 'No new jobs this time.');
+}
+
 function selfTest() {
   console.log('SHEET_ID set: ' + !!prop_('SHEET_ID') + ', PASSCODE set: ' + !!prop_('PASSCODE') + ', ANTHROPIC_API_KEY set: ' + !!prop_('ANTHROPIC_API_KEY'));
   var leads = readLeads_();
