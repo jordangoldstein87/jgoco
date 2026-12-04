@@ -946,6 +946,7 @@ function webJson_(system, user, searches, fetches, what) {
   }
   if (data.stop_reason === 'pause_turn') throw userErr_(what + ' ran long. Try again.');
   var text = textOf_(data);
+  console.log(what + ': ' + (((data.usage || {}).server_tool_use || {}).web_search_requests || 0) + ' web searches, stop ' + data.stop_reason + ', ' + text.length + ' chars of answer');
   var m = text.match(/```json\s*([\s\S]*?)```/);
   var raw = m ? m[1] : text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
   try { return JSON.parse(raw); } catch (e) { throw userErr_(what + ' came back garbled. Try again.'); }
@@ -1001,12 +1002,12 @@ function scanRun_() {
   var seen = {};
   leads.forEach(function (l) { seen[jobKey_(l.company, l.role)] = 1; });
   var fits = ['Strongest fit', 'Training role', 'Stretch', 'Ops option'];
-  var add = [];
+  var add = [], found = arr_(out.jobs).length, dup = 0, nolink = 0;
   arr_(out.jobs).forEach(function (j) {
     var role = str_(j.role).trim(), company = str_(j.company).trim(), link = url_(j.link);
-    if (!role || !company || !link) return;
+    if (!role || !company || !link) { nolink++; return; }
     var key = jobKey_(company, role);
-    if (seen[key]) return;
+    if (seen[key]) { dup++; return; }
     seen[key] = 1;
     add.push({
       role: role.slice(0, 200), company: company.slice(0, 200), fit: fits.indexOf(str_(j.fit)) >= 0 ? str_(j.fit) : 'Stretch',
@@ -1042,7 +1043,7 @@ function scanRun_() {
     });
     return done;
   });
-  return { added: added, leads: readLeads_(), aiLeft: aiLeft_() };
+  return { added: added, found: found, dup: dup, nolink: nolink, leads: readLeads_(), aiLeft: aiLeft_() };
 }
 
 /* ---------- Company read: what it is, what people say about working there ---------- */
@@ -1305,7 +1306,8 @@ function warmAll() {
 
 /* Run from the editor: the same search as the portal's "Find new jobs now" button. */
 function scanNow() {
-  var r = scanJobs_();
+  var r = scanRun_(); // no 20-minute wait when run by hand
+  console.log('Found ' + r.found + ' openings; ' + r.dup + ' already in the list, ' + r.nolink + ' without a usable link.');
   console.log(r.added.length ? 'Added ' + r.added.length + ': ' + r.added.map(function (a) { return a.role + ' at ' + a.company + (a.list === 'low' ? ' (Under 90K)' : ''); }).join('; ') : 'No new jobs this time.');
 }
 
