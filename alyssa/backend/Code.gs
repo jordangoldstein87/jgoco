@@ -91,7 +91,8 @@ var ACTIONS = {
   'ai.company': function (r) { return companyRead_(r.id, !!r.refresh); },
   'commute': function (r) { return commute_(r.id, !!r.refresh); },
   'job.peek': function (r) {
-    return { read: cached_(READS_TAB, r.id), company: cached_(COMPANY_TAB, r.id), contacts: cached_(CONTACTS_TAB, r.id), apollo: cached_(APOLLO_TAB, r.id), outreach: listOutreach_(r.id), aiLeft: aiLeft_(), apolloOn: !!prop_('APOLLO_API_KEY') };
+    var rd = cached_(READS_TAB, r.id), co = cached_(COMPANY_TAB, r.id);
+    return { read: rd && rd.voice === 'you' ? rd : null, company: co && co.voice === 'you' ? co : null, contacts: cached_(CONTACTS_TAB, r.id), apollo: cached_(APOLLO_TAB, r.id), outreach: listOutreach_(r.id), aiLeft: aiLeft_(), apolloOn: !!prop_('APOLLO_API_KEY') };
   },
   'contacts.find': function (r) { return findContacts_(r.id, !!r.refresh); },
   'contacts.verify': function (r) { return verifyEmail_(r.email); },
@@ -186,8 +187,11 @@ function aiLeft_() {
 }
 
 // Counts one AI call against today's limit, or refuses with a friendly message.
+var WARMING_ = false;
+
 function spendAi_() {
   if (!prop_('ANTHROPIC_API_KEY')) throw userErr_('AI is not set up yet (no ANTHROPIC_API_KEY in Script Properties).');
+  if (WARMING_) return;
   withLock_(function () {
     var props = PropertiesService.getScriptProperties();
     var key = 'AI_USED_' + today_();
@@ -558,7 +562,10 @@ function rules_() {
     'She wants ' + goal + '.\n' +
     'Rules: use only facts that appear in her resume or the job details given. Never invent experience, employers, titles, dates, numbers, ' +
     'certifications or results. If something the job wants is missing from her background, name it as a gap and suggest an honest way to address it. ' +
-    'Write plainly and warmly, without hype.';
+    'Write plainly and warmly, without hype.\n' +
+    'Voice: she reads everything you write in her own portal, so talk to her directly. Use "you" and "your" ("your AGM role", "you have not shown payroll work"). ' +
+    'Never call her "she", "her", "the candidate" or use her name in notes, reads, tips or reasons. Anything she will send or paste as her own ' +
+    '(emails, cover-letter angles) is written in her voice with "I" and "my". Resume lines keep normal resume style.';
 }
 
 /* Posting text, when the page lets us read it. */
@@ -634,7 +641,7 @@ var READ_SCHEMA = {
 };
 
 function aiRead_(id, refresh) {
-  if (!refresh) { var hit = cached_(READS_TAB, id); if (hit) return { read: hit, cached: true, aiLeft: aiLeft_() }; }
+  if (!refresh) { var hit = cached_(READS_TAB, id); if (hit && hit.voice === 'you') return { read: hit, cached: true, aiLeft: aiLeft_() }; }
   var lead = findLead_(id);
   spendAi_();
   var base = baseResume_();
@@ -651,6 +658,7 @@ function aiRead_(id, refresh) {
   var read = claudeJson_({ system: rules_(), messages: [{ role: 'user', content: user }], schema: READ_SCHEMA, effort: 'medium' });
   read.fetched = !!post.ok;
   read.generated = now_();
+  read.voice = 'you';
   putCache_(READS_TAB, id, read);
   return { read: read, cached: false, aiLeft: aiLeft_() };
 }
@@ -783,6 +791,7 @@ function apollo_(method, path, params) {
 }
 
 function spendApollo_(n) {
+  if (WARMING_) return;
   withLock_(function () {
     var props = PropertiesService.getScriptProperties();
     var key = 'APOLLO_USED_' + today_();
@@ -946,7 +955,7 @@ function str_(s) { return s == null ? '' : String(s); }
 /* ---------- Company read: what it is, what people say about working there ---------- */
 
 function companyRead_(id, refresh) {
-  if (!refresh) { var hit = cached_(COMPANY_TAB, id); if (hit && (arr_(hit.sources).length || (hit.v === 2 && sameDay_(hit.generated)))) return { company: hit, cached: true, aiLeft: aiLeft_() }; }
+  if (!refresh) { var hit = cached_(COMPANY_TAB, id); if (hit && hit.voice === 'you' && (arr_(hit.sources).length || (hit.v === 2 && sameDay_(hit.generated)))) return { company: hit, cached: true, aiLeft: aiLeft_() }; }
   var lead = findLead_(id);
   spendAi_();
   var system = rules_() + '\nNow you are researching an employer so she can decide whether to apply and prepare. Use web search. ' +
@@ -986,7 +995,7 @@ function companyRead_(id, refresh) {
     questions_to_ask: arr_(c.questions_to_ask).map(str_).filter(String),
     bottom_line: str_(c.bottom_line),
     sources: arr_(c.sources).map(function (x) { return { title: str_(x && x.title), url: url_(x && x.url) }; }).filter(function (x) { return x.url; }),
-    generated: now_(), v: 2
+    generated: now_(), v: 2, voice: 'you'
   };
   putCache_(COMPANY_TAB, id, out);
   return { company: out, cached: false, aiLeft: aiLeft_() };
@@ -1165,6 +1174,50 @@ function takeDraft_(id) {
 }
 
 /* Run once from the editor to check the setup (it logs counts, never the values). */
+/* ---------- Pre-research: every lead researched ahead of time, so the portal opens instantly ----------
+   warmAll() skips anything already saved and stops before Apps Script's 6-minute limit; run it again
+   (or let the trigger from installWarm() run it every 10 minutes) until the log says nothing is left.
+   A step that fails is not retried until the next day. */
+function warmAll() {
+  var start = Date.now(), done = [], left = 0;
+  var props = PropertiesService.getScriptProperties();
+  var failKey = 'WARM_FAILED_' + today_();
+  var failed = JSON.parse(props.getProperty(failKey) || '{}');
+  Object.keys(props.getProperties()).forEach(function (k) { if (/^WARM_FAILED_/.test(k) && k !== failKey) props.deleteProperty(k); });
+  var steps = [
+    ['contacts', function (id) { return !!cached_(CONTACTS_TAB, id); }, function (id) { findContacts_(id, false); }],
+    ['apollo', function (id) { var h = cached_(APOLLO_TAB, id); return !prop_('APOLLO_API_KEY') || !!(h && (h.v === 2 || arr_(h.people).length)); }, function (id) { apolloDig_(id, false, ''); }],
+    ['read', function (id) { var h = cached_(READS_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { aiRead_(id, false); }],
+    ['company', function (id) { var h = cached_(COMPANY_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { companyRead_(id, false); }],
+    ['commute', function (id) { return !!cached_(COMMUTE_TAB, id); }, function (id) { commute_(id, false); }]
+  ];
+  WARMING_ = true;
+  try {
+    readLeads_().forEach(function (lead) {
+      steps.forEach(function (st) {
+        var tag = lead.id + ':' + st[0];
+        if (failed[tag] || st[1](lead.id)) return;
+        if (Date.now() - start > 4 * 60 * 1000) { left++; return; }
+        try { st[2](lead.id); done.push(tag); }
+        catch (e) { failed[tag] = 1; console.warn(tag + ' failed: ' + (e && e.message)); }
+      });
+    });
+  } finally {
+    WARMING_ = false;
+    props.setProperty(failKey, JSON.stringify(failed));
+  }
+  console.log('Pre-researched ' + done.length + ' steps this run. ' + (left ? left + ' steps left: run again.' : 'Nothing left to do.') +
+    (Object.keys(failed).length ? ' Failed today (retried tomorrow): ' + Object.keys(failed).join(', ') : ''));
+}
+
+/* Run once from the editor: pre-research every 10 minutes, so new leads from the nightly search are ready
+   before she opens them. A run with nothing to do takes a few seconds. */
+function installWarm() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'warmAll') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('warmAll').timeBased().everyMinutes(10).create();
+  console.log('Pre-research will run every 10 minutes.');
+}
+
 function selfTest() {
   console.log('SHEET_ID set: ' + !!prop_('SHEET_ID') + ', PASSCODE set: ' + !!prop_('PASSCODE') + ', ANTHROPIC_API_KEY set: ' + !!prop_('ANTHROPIC_API_KEY'));
   var leads = readLeads_();
