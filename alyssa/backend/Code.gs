@@ -1463,6 +1463,17 @@ function warmAll() {
     (Object.keys(failed).length ? ' Failed today (retried tomorrow): ' + Object.keys(failed).join(', ') : ''));
 }
 
+/* Run from the editor: map the drive for every job that has none yet (no AI, a few seconds each). */
+function warmCommutes() {
+  var done = 0, failed = [];
+  visibleLeads_().forEach(function (l) {
+    var h = cached_(COMMUTE_TAB, l.id);
+    if (h && (h.v === 3 || h.remote)) return;
+    try { commute_(l.id, false); done++; } catch (e) { failed.push(l.role + ' at ' + l.company + ': ' + (e && e.message)); }
+  });
+  console.log('Mapped ' + done + ' commutes.' + (failed.length ? ' Failed: ' + failed.join('; ') : ''));
+}
+
 /* Run from the editor: the same search as the portal's "Find new jobs now" button. */
 function scanOtherNow() { scanNow('other'); }
 
