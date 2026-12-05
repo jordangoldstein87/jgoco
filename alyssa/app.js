@@ -265,7 +265,75 @@
   const brief = (x, n) => { x = String(x || "").trim(); const f = x.split(/(?<=[.!?])\s+/)[0] || x; n = n || 150; return f.length > n ? f.slice(0, n).replace(/\s+\S*$/, "") + "…" : f; };
   const bul = (arr, n) => '<ul class="bul">' + (arr || []).filter(Boolean).slice(0, n || 99).map((x) => "<li>" + esc(brief(x)) + "</li>").join("") + "</ul>";
   const pop = (title, inner) => '<details class="pop"><summary>' + title + "</summary><div>" + inner + "</div></details>";
-  const real = (v) => v && !/^not found|^unknown|^n\/a/i.test(String(v).trim());
+  const real = (v) => v && !/^not found|^unknown|^n\/a|^not yet/i.test(String(v).trim());
+  // Plus / minus lists for what is good and what to watch.
+  const pm = (arr, n, con) => '<ul class="pm' + (con ? " con" : "") + '">' + (arr || []).filter(real).slice(0, n || 99).map((x) => "<li>" + esc(brief(x)) + "</li>").join("") + "</ul>";
+  const sub = (label, inner, cls) => '<div class="subsec"><h3 class="lbl' + (cls ? " " + cls : "") + '">' + label + "</h3>" + inner + "</div>";
+  const clock = (m) => { m = ((m % 1440) + 1440) % 1440; const h = Math.floor(m / 60), mm = m % 60; return (h % 12 || 12) + ":" + ("0" + mm).slice(-2) + (h < 12 ? " AM" : " PM"); };
+  const driveTone = (m) => (m <= 30 ? "ok" : m <= 50 ? "warn" : "bad");
+  const rateTone = (v) => (v >= 4 ? "ok" : v >= 3.5 ? "acc" : v >= 3 ? "warn" : "bad");
+  const pctTone = (p) => (p >= 75 ? "ok" : p >= 55 ? "warn" : "bad");
+
+  /* A review site's free-text rating, pulled apart into an overall score, percentages, category scores and a count. */
+  function parseRating(r) {
+    const t = String(r.rating || ""), rv = String(r.reviews || "");
+    const o = (t.match(/(\d(?:\.\d+)?)\s*(?:\/\s*5|out of 5)/i) || [])[1];
+    const pcts = [];
+    t.replace(/(\d{1,3})\s*%\s*(?:of employees\s+)?(?:would\s+)?([a-z][a-z ]*)/gi, (m0, p, w) => {
+      const label = /recommend/i.test(w) ? "Recommend" : /ceo/i.test(w) ? "Approve of CEO" : "";
+      if (label && !pcts.some((x) => x.label === label)) pcts.push({ p: Math.min(100, +p), label });
+      return m0;
+    });
+    const subs = [];
+    t.replace(/([A-Za-z][A-Za-z&\/\- ]{2,28}?)\s*(?:at|:)?\s*(\d\.\d)\b(?!\s*\/\s*5)/g, (m0, lab, v) => {
+      lab = lab.trim().replace(/^(with|and|about|average|overall)\s+/i, "");
+      if (!lab || /overall|rating|average|about|category|reviews/i.test(lab) || +v > 5) return m0;
+      subs.push({ label: lab.charAt(0).toUpperCase() + lab.slice(1), v: +v });
+      return m0;
+    });
+    const cm = (rv + " " + t).match(/([\d,]+)\s+(?:management\s+)?reviews?/i);
+    const count = cm && cm[1] !== "0" ? cm[1] : "";
+    const note = real(rv) ? rv.replace(/[\d,]+\s+(?:management\s+)?reviews?/i, "").replace(/[()]/g, "").replace(/^[\s;,.\-]+|[\s;,.\-]+$/g, "") : "";
+    return { overall: o ? +o : null, pcts, subs: subs.slice(0, 4), count, note };
+  }
+
+  function ratingTile(r) {
+    const x = parseRating(r), link = safeUrl(r.url);
+    let h = '<div class="rt"><div class="rt-top"><b>' + esc(r.site) + "</b>" + (link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener">Reviews ↗</a>' : "") + "</div>";
+    if (x.overall !== null) h += '<div class="rt-score"><span class="rt-n ' + rateTone(x.overall) + '">' + x.overall.toFixed(1) + '</span><span class="rt-of">/ 5</span><span class="stars" aria-hidden="true"><span style="width:' + Math.round(x.overall / 5 * 100) + '%"></span></span></div>';
+    if (x.pcts.length) h += '<div class="rings">' + x.pcts.map((q) => '<div class="ringw"><div class="ring ' + pctTone(q.p) + '" style="--p:' + q.p + '"><span>' + q.p + "%</span></div><small>" + esc(q.label) + "</small></div>").join("") + "</div>";
+    if (x.subs.length) h += '<div class="rt-subs">' + x.subs.map((q) => '<div class="sb"><span>' + esc(q.label) + '</span><div class="bar"><i class="' + rateTone(q.v) + '" style="width:' + Math.round(q.v / 5 * 100) + '%"></i></div><b>' + q.v.toFixed(1) + "</b></div>").join("") + "</div>";
+    if (x.overall === null && !x.pcts.length && !x.subs.length) h += '<p class="mut sm" style="margin:6px 0 0">' + (real(r.rating) ? esc(brief(r.rating, 80)) : "No rating found") + "</p>";
+    const ft = [x.count && x.count + " reviews", x.note && brief(x.note, 50)].filter(Boolean).join(" · ");
+    return h + (ft ? '<div class="rt-ft">' + esc(ft) + "</div>" : "") + "</div>";
+  }
+
+  /* At-a-glance tiles: a big number or word, with a small label under it. */
+  function statTiles(c, org) {
+    const out = [];
+    const num = (s, words) => { const m = String(s || "").match(new RegExp("([\\d,]+\\+?)(?:\\s*[-–]\\s*([\\d,]+\\+?))?\\s*(" + words + ")", "i")); return m ? { v: m[1] + (m[2] ? "–" + m[2] : ""), l: m[3].toLowerCase() } : null; };
+    const emp = org && org.employees ? { v: Number(org.employees).toLocaleString(), l: "employees" } : real(c.size) ? num(c.size, "employees") : null;
+    if (emp) out.push(emp);
+    const loc = real(c.locations) ? num(c.locations, "properties|hotels|locations|restaurants|cafés|cafes|sites|venues|rooms") || num(c.size, "locations|restaurants|cafés|cafes|rooms|properties") : null;
+    if (loc) out.push(loc);
+    const own = real(c.ownership) ? String(c.ownership).split(/[;.(]|,\s/)[0].trim() : "";
+    if (own && own.length <= 26) out.push({ v: own, l: "ownership", small: true });
+    if (org && org.industry && out.length < 4) out.push({ v: org.industry, l: "industry", small: true });
+    return out.length ? '<div class="stats">' + out.map((t) => '<div class="stat"><b' + (t.small ? ' class="sm"' : "") + ">" + esc(t.v) + "</b><small>" + esc(t.l) + "</small></div>").join("") + "</div>" : "";
+  }
+
+  /* Both ways: leave home at 8 AM, and leave work at 4 PM or 6 PM, with the time she arrives. */
+  function commuteHTML(c) {
+    if (!c || c.remote || !c.driveAm) return "";
+    const legs = c.legs || [{ dir: "there", leave: 510, min: c.driveAm }].concat(c.drivePm ? [{ dir: "home", leave: 1050, min: c.drivePm }] : []);
+    const max = Math.max(60, ...legs.map((g) => g.min));
+    return '<div class="cm"><h3 class="lbl">Your commute</h3>' + legs.map((g) => {
+      const there = g.dir === "there", t = driveTone(g.min);
+      return '<div class="cm-row"><span class="cm-dir ' + (there ? "there" : "home") + '" aria-hidden="true">' + (there ? "→" : "←") + "</span>" +
+        '<div class="cm-t"><b>' + (there ? "Leave home " : "Leave work ") + clock(g.leave) + "</b><span>" + (there ? "Arrive " : "Home by ") + clock(g.leave + g.min) + "</span></div>" +
+        '<div class="bar"><i class="' + t + '" style="width:' + Math.round(g.min / max * 100) + '%"></i></div><b class="cm-min ' + t + '">' + g.min + " min</b></div>";
+    }).join("") + '<p class="mut sm" style="margin:6px 0 0">' + esc([c.miles && c.miles + " mi", c.route].filter(Boolean).join(" · ")) + (c.legs ? "" : " · times are from an older estimate") + "</p></div>";
+  }
 
   /* Research: every step at once. Each is its own request, so none hits Apps Script's time limit.
      Apollo goes last because it looks in the companies the contact search identified. */
@@ -292,7 +360,7 @@
     const spin = '<span class="spin"></span>';
     const drive = c && c.remote ? "Remote" : c && c.driveAm ? esc(c.driveAm + " min") : j.busy.commute ? spin : "—";
     const tone = c && c.driveAm ? (c.driveAm <= 30 ? "ok" : c.driveAm <= 50 ? "warn" : "bad") : "";
-    const sub = c && !c.remote && c.driveAm ? [c.miles && c.miles + " mi", c.drivePm && c.drivePm + " min home", c.route].filter(Boolean).join(" · ") : "";
+
     const map = c && c.map ? '<img class="map" src="' + c.map + '" alt="Map of the drive to ' + esc(c.destLabel || l.company) + '">'
       : j.busy.commute ? '<div class="map mapph">' + spin + "</div>" : "";
     el.innerHTML = '<div class="herogrid' + (map ? "" : " nomap") + '"><div>' +
@@ -301,8 +369,8 @@
       "<h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + (l.location ? ' <span class="mut">· ' + esc(l.location) + "</span>" : "") + "</div>" +
       '<div class="facts f3">' + fact("Pay", esc(l.pay || "Not listed")) +
       fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
-      fact("Drive", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
-      (sub ? '<p class="mut sm" style="margin:8px 0 0">' + esc(sub) + "</p>" : "") +
+      fact("Drive at 8 AM", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
+      commuteHTML(c) +
       (j.err.commute && !c ? '<p class="mut sm" style="margin:8px 0 0">Could not map the drive. <button class="lnk" id="cmRetry">Try again</button></p>' : "") +
       '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
       (c && safeUrl(c.directions) ? '<a class="btn x sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Directions ↗</a>' : "") + "</div>" +
@@ -343,11 +411,11 @@
     const ns = r.next_steps || {};
     const gaps = r.gaps || [];
     let h = '<div class="hd"><h2>Quick read</h2>' + stamp(r.generated) + '<button class="btn x sm" id="readRef">Refresh</button></div>';
-    h += '<div class="score"><div class="n ' + cls + '">' + esc(n || "?") + '</div><b style="font-weight:500;color:var(--ink)">' + esc(brief(r.verdict, 160)) + "</b></div>";
+    h += '<div class="score"><div class="ring big ' + (n >= 8 ? "ok" : n >= 6 ? "acc" : n >= 4 ? "warn" : "bad") + '" style="--p:' + n * 10 + '"><span>' + esc(n || "?") + '<small>/10</small></span></div><b style="font-weight:500;color:var(--ink)">' + esc(brief(r.verdict, 160)) + "</b></div>";
     if (r.fetched === false || cav.length) h += '<div class="caveat">⚠ ' + esc(r.fetched === false ? "Couldn't open the posting, so this is based on the Sheet's details." : brief(cav[0], 120)) +
       (cav.length > (r.fetched === false ? 0 : 1) ? ' <details class="inl"><summary>more</summary>' + bul(cav) + "</details>" : "") + "</div>";
-    h += '<div class="kv" style="margin-top:12px"><div><h3 class="lbl ok">Why you fit</h3>' + bul(r.lead_with, 3) + "</div>" +
-      '<div><h3 class="lbl warn">Watch out for</h3>' + (gaps.length ? bul(gaps.map((g) => g.gap), 3) : '<p class="mut sm">Nothing major.</p>') + "</div></div>";
+    h += '<div class="subsec"><div class="kv"><div><h3 class="lbl ok">Why you fit</h3>' + pm(r.lead_with, 3) + "</div>" +
+      '<div><h3 class="lbl warn">Watch out for</h3>' + (gaps.length ? pm(gaps.map((g) => g.gap), 3, true) : '<p class="mut sm">Nothing major.</p>') + "</div></div></div>";
     if (ns.decision) h += '<p class="next"><span class="pill ' + (/skip/i.test(ns.decision) ? "st-pass" : /now/i.test(ns.decision) ? "st-interviewing" : "st-applied") + '">' + esc(ns.decision) + "</span> " + esc(brief(ns.why, 140)) + "</p>";
     let more = "";
     if ((r.interview_questions || []).length) more += pop("Likely interview questions (" + r.interview_questions.length + ")", r.interview_questions.map((q) => '<div class="qa"><b>' + esc(q.question) + '</b><br><span class="mut sm">Your story:</span> <span class="sm">' + esc(brief(q.story, 220)) + "</span></div>").join(""));
@@ -357,6 +425,7 @@
     if (ns.posting_check || ns.who_to_contact) more += pop("Next steps", bul([ns.posting_check, ns.who_to_contact]));
     if (more) h += '<div class="pops">' + more + "</div>";
     el.innerHTML = h;
+    void cls;
     $("#readRef").onclick = () => { if (confirm("Get a fresh read? It uses 1 of today's AI requests.")) runRead(id, true); };
     const ac = $("#angleCopy"); if (ac) ac.onclick = () => copy(r.outreach_angle, "Angle");
   }
@@ -398,17 +467,20 @@
     }
     const th = c.employee_themes || {};
     const found = (c.sources || []).length > 0;
-    let h = '<div class="hd"><h2>' + esc(real(c.company) ? brief(c.company, 60) : "The company") + "</h2>" + stamp(c.generated) + '<button class="btn x sm" id="coRef">Refresh</button></div>';
+    let h = '<div class="hd"><h2>The company</h2>' + stamp(c.generated) + '<button class="btn x sm" id="coRef">Refresh</button></div>';
     if (c.is_agency_post || real(c.agency_note) && /agency/i.test(c.agency_note)) h += '<p class="caveat">⚠ ' + esc(brief(c.agency_note || "Agency posting: the employer is not named. Ask the recruiter.", 140)) + "</p>";
     const line = found && real(c.bottom_line) ? brief(c.bottom_line, 200) : org && org.about ? brief(org.about, 200) : real(c.overview) ? brief(c.overview, 200) : "";
-    if (line) h += '<p style="color:var(--ink);margin:0 0 8px">' + esc(line) + "</p>";
-    const facts = [real(c.size) ? c.size : org && org.employees ? Number(org.employees).toLocaleString() + " employees" : "", org && org.industry, real(c.locations) ? c.locations : org && [org.city, org.state].filter(Boolean).join(", "), real(c.ownership) && c.ownership]
-      .filter(Boolean).map((x) => brief(x, 60));
-    if (facts.length) h += '<p class="mut sm" style="margin:0 0 8px">' + esc(facts.join(" · ")) + "</p>";
-    if ((c.ratings || []).length) h += '<div class="row" style="gap:6px;margin-bottom:6px">' + c.ratings.map((r) => '<span class="pill">' + esc(r.site) + ": " + esc(r.rating) + (r.reviews ? " · " + esc(r.reviews) : "") + (safeUrl(r.url) ? ' <a href="' + esc(safeUrl(r.url)) + '" target="_blank" rel="noopener" aria-label="Open">↗</a>' : "") + "</span>").join("") + "</div>";
-    if ((th.pros || []).length || (th.cons || []).length) h += '<div class="kv"><div><h3 class="lbl ok">Employees like</h3>' + ((th.pros || []).length ? bul(th.pros, 3) : '<p class="mut sm">Nothing found.</p>') +
-      '</div><div><h3 class="lbl warn">Employees dislike</h3>' + ((th.cons || []).length ? bul(th.cons, 3) : '<p class="mut sm">Nothing found.</p>') + "</div></div>";
-    if ((c.red_flags || []).length) h += '<h3 class="lbl bad" style="margin-top:10px">Red flags</h3><ul class="bul">' + c.red_flags.slice(0, 3).map((f) => "<li>" + esc(brief(f.issue + (f.detail ? ": " + f.detail : ""), 140)) + " " + ext(f.url, "source") + "</li>").join("") + "</ul>";
+    h += '<p class="coname">' + esc(real(c.company) ? c.company : l.company) + "</p>" + (line ? '<p class="bline">' + esc(line) + "</p>" : "");
+    const flags = (c.red_flags || []).filter((f) => real(f.issue));
+    if (flags.length) h += '<div class="flags" role="note"><div class="flags-hd">⚑ Red flags · ' + flags.length + '</div><ul>' + flags.slice(0, 3).map((f) => "<li><b>" + esc(f.issue) + "</b>" + (f.detail ? " " + esc(brief(f.detail, 130)) : "") + " " + ext(f.url, "source") + "</li>").join("") + "</ul></div>";
+    else if (found) h += '<div class="flags none">✓ No red flags found in the search</div>';
+    const tiles = statTiles(c, org);
+    if (tiles) h += sub("At a glance", tiles);
+    const rts = (c.ratings || []).filter((r) => r && r.site);
+    if (rts.length) h += sub("Employee ratings", '<div class="rts">' + rts.map(ratingTile).join("") + "</div>");
+    const pros = (th.pros || []).filter(real), cons = (th.cons || []).filter(real);
+    if (pros.length || cons.length) h += sub("What employees say", '<div class="kv"><div><h3 class="lbl ok">Like</h3>' + (pros.length ? pm(pros, 3) : '<p class="mut sm">Nothing found.</p>') +
+      '</div><div><h3 class="lbl warn">Dislike</h3>' + (cons.length ? pm(cons, 3, true) : '<p class="mut sm">Nothing found.</p>') + "</div></div>");
     if (!found && !org) h += '<p class="mut sm">The search found little about this employer. The links below go straight to reviews.</p>';
     let more = "";
     if ((c.news || []).length) more += pop("Recent news (" + c.news.length + ")", '<ul class="bul">' + c.news.map((n) => "<li>" + (n.date ? '<span class="mut">' + esc(n.date) + "</span> " : "") + ext(n.url, n.headline) + "</li>").join("") + "</ul>");

@@ -1200,17 +1200,19 @@ function commute_(id, refresh) {
     gp = (c && c.place && !refresh) ? c.place : placesFind_(lead);
     if (gp) place = { dest: gp.address, source: 'Google Places match for "' + gp.name + '" (check it is the right location)' };
   }
-  if (!c || c.dest !== place.dest) {
-    var am = leg_(home, place.dest, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(8, 30));
+  // Three drives on the next weekday, with traffic: leave home at 8 AM, and leave work at 4 PM or 6 PM.
+  if (!c || c.dest !== place.dest || c.v !== 3) {
+    var am = leg_(home, place.dest, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(8, 0));
     if (!am) throw userErr_('Google Maps could not find a route to "' + place.dest + '".');
-    var pm = leg_(place.dest, home, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(17, 30));
-    var off = leg_(home, place.dest, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(11, 0));
-    var transit = leg_(home, place.dest, Maps.DirectionFinder.Mode.TRANSIT, nextWeekday_(8, 0));
+    var pm4 = leg_(place.dest, home, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(16, 0));
+    var pm6 = leg_(place.dest, home, Maps.DirectionFinder.Mode.DRIVING, nextWeekday_(18, 0));
     c = {
+      v: 3,
       dest: place.dest, destLabel: am.endAddress || place.dest, destSource: place.source,
       miles: am.miles, route: am.summary,
-      driveAm: am.minutes, drivePm: pm ? pm.minutes : null, driveOff: off ? off.minutes : null,
-      transit: transit ? transit.minutes : null,
+      // leave = minutes after midnight; min = drive minutes in traffic
+      legs: [{ dir: 'there', leave: 8 * 60, min: am.minutes }].concat(pm4 ? [{ dir: 'home', leave: 16 * 60, min: pm4.minutes }] : [], pm6 ? [{ dir: 'home', leave: 18 * 60, min: pm6.minutes }] : []),
+      driveAm: am.minutes, drivePm: pm4 ? pm4.minutes : pm6 ? pm6.minutes : null,
       polyline: am.polyline || '',
       place: gp,
       engine: mapsKey_() ? 'Google Maps Platform (Routes API)' : 'Google Maps',
@@ -1283,7 +1285,7 @@ function warmAll() {
     ['apollo', function (id) { var h = cached_(APOLLO_TAB, id); return !prop_('APOLLO_API_KEY') || !!(h && (h.v === 2 || arr_(h.people).length)); }, function (id) { apolloDig_(id, false, ''); }],
     ['read', function (id) { var h = cached_(READS_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { aiRead_(id, false); }],
     ['company', function (id) { var h = cached_(COMPANY_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { companyRead_(id, false); }],
-    ['commute', function (id) { return !!cached_(COMMUTE_TAB, id); }, function (id) { commute_(id, false); }]
+    ['commute', function (id) { var h = cached_(COMMUTE_TAB, id); return !!(h && (h.v === 3 || h.remote)); }, function (id) { commute_(id, false); }]
   ];
   WARMING_ = true;
   try {
