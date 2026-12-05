@@ -19,7 +19,8 @@
  * The Leads tab's columns A-L belong to the nightly agent and are never reordered, renamed or
  * inserted into. The portal writes Status (column I) and its own columns from M onward, which it
  * finds by their header names in row 1. "Find new jobs" (jobs.scan) appends new rows in the same
- * A-L layout the nightly agent uses and never changes existing rows. Everything else lives in tabs
+ * A-L layout the nightly agent uses and never changes existing rows. The "Under 90K" and "Other Paths"
+ * tabs (roles outside HR that use her people and hospitality operations background) share that layout. Everything else lives in tabs
  * this script creates.
  */
 
@@ -29,6 +30,7 @@ var TZ = 'America/Los_Angeles';
 
 var LEADS_TAB = 'Leads';
 var LOW_TAB = 'Under 90K';
+var OTHER_TAB = 'Other Paths';
 var BASE_TAB = 'Base Resume';
 var TAILORED_TAB = 'Tailored Resumes';
 var READS_TAB = 'AI Reads';
@@ -108,7 +110,7 @@ var ACTIONS = {
   'outreach.log': function (r) { return logOutreach_(r); },
   'outreach.list': function (r) { return { items: listOutreach_(r.id) }; },
   'draft.stash': function (r) { return stashDraft_(r); },
-  'jobs.scan': function () { return scanJobs_(); }
+  'jobs.scan': function (r) { return scanJobs_(r && r.mode === 'other' ? 'other' : 'main'); }
 };
 
 /* ---------- auth, limits, plumbing ---------- */
@@ -251,7 +253,7 @@ function readLeads_() {
   return withLock_(function () {
     var main = readTab_(LEADS_TAB, 'main');
     if (main === null) throw userErr_('The Sheet has no "Leads" tab.');
-    return main.concat(readTab_(LOW_TAB, 'low') || []);
+    return main.concat(readTab_(LOW_TAB, 'low') || [], readTab_(OTHER_TAB, 'other') || []);
   });
 }
 
@@ -972,33 +974,45 @@ function jobKey_(company, role) {
   return n(company) + '|' + n(role);
 }
 
-function scanJobs_() {
-  var props = PropertiesService.getScriptProperties();
-  var last = Number(props.getProperty('SCAN_LAST') || 0);
+function scanJobs_(mode) {
+  var props = PropertiesService.getScriptProperties(), KEY = mode === 'other' ? 'SCAN_LAST_OTHER' : 'SCAN_LAST';
+  var last = Number(props.getProperty(KEY) || 0);
   if (Date.now() - last < SCAN_GAP_MIN * 60000) {
     var wait = Math.ceil((last + SCAN_GAP_MIN * 60000 - Date.now()) / 60000);
     throw userErr_('A search just ran. Try again in ' + wait + ' minute' + (wait === 1 ? '' : 's') + '.');
   }
-  props.setProperty('SCAN_LAST', String(Date.now()));
-  try { return scanRun_(); }
-  catch (e) { props.deleteProperty('SCAN_LAST'); throw e; } // a failed search can be retried right away
+  props.setProperty(KEY, String(Date.now()));
+  try { return scanRun_(mode); }
+  catch (e) { props.deleteProperty(KEY); throw e; } // a failed search can be retried right away
 }
 
-function scanRun_() {
+/* What "Find other paths" looks for: roles outside HR that use the same strengths. */
+var OTHER_PATHS_ = 'Look for roles OUTSIDE HR that still use her people leadership, training and hospitality operations experience: ' +
+  'general manager or assistant general manager at restaurants and restaurant groups; hotel operations, front office or rooms manager; ' +
+  'director or manager of service, service standards or guest experience; pre-opening or opening-team trainer; culture, onboarding or ' +
+  'employee experience lead at a hospitality brand; district or area manager for restaurants, retail or entertainment (theme parks, venues, studios); ' +
+  'and "people and operations" or operations support roles at growing restaurant chains. Prefer roles where much of the job is hiring, coaching ' +
+  'and developing teams, training and service standards. Do NOT return HR manager, HR business partner, people and culture manager or HR director ' +
+  'roles: those belong to her main search. ';
+
+function scanRun_(mode) {
+  var other = mode === 'other';
   var leads = readLeads_();
   spendAi_();
   var home = prop_('HOME_ORIGIN');
   var have = leads.map(function (l) { return '- ' + l.role + ' at ' + l.company; }).join('\n');
   var system = rules_() + '\n\nYou are searching the web for NEW job openings for her. Use web_search with at least 6 different queries ' +
     '(job boards such as LinkedIn, Indeed, ZipRecruiter, Glassdoor, Culinary Agents, BuiltIn, hospitality recruiters, and company career pages). ' +
+    (other ? OTHER_PATHS_ :
     'Look for roles that match her resume and what she wants: HR manager, people and culture, HR business partner, assistant director or director of HR or people, ' +
-    'training and learning and development roles, and a few hospitality operations roles as a secondary option. Prefer restaurant groups, hotels, multi-unit hospitality, ' +
-    'food and beverage, retail or entertainment with hourly, multi-site teams. ' +
+    'training and learning and development roles, and a few hospitality operations roles as a secondary option. ') +
+    'Prefer restaurant groups, hotels, multi-unit hospitality, food and beverage, retail or entertainment with hourly, multi-site teams. ' +
     (home ? 'Location: within a reasonable commute of ' + home + ', or remote or hybrid. ' : 'Location: near her home area, or remote or hybrid. ') +
     'Prefer postings from the last two weeks. Skip entry-level coordinator or generalist roles, and anything that needs 10+ years as an HR director unless it is a near fit. ' +
     'Never report a search or tool failure; try other queries instead. Only include jobs you actually found, with the most direct posting link you saw. Never invent a job, a link or a pay range.\n' +
     'Fields: fit is exactly one of Strongest fit, Training role, Stretch, Ops option. pay is the listed range as written, or "Not listed". ' +
-    'what: one or two plain sentences on what the role is. how: one or two sentences on how it could work for you, talking to her as "you". ' +
+    'what: one or two plain sentences on what the role is. ' + (other ? 'how: one or two sentences on why this could suit you, naming the parts of your background it uses, talking to her as "you". '
+      : 'how: one or two sentences on how it could work for you, talking to her as "you". ') +
     'notes: posting age and anything worth knowing, short. under_90k: true when the listed pay clearly tops out under about $90K a year.\n' +
     'End with one JSON object and nothing after it, in a ```json block, shaped like: ' + SCAN_SCHEMA_HINT + '. Up to 8 jobs. If you found nothing new, return {"jobs":[]}.';
   var user = 'Today is ' + today_() + '. These jobs are already in her list, so do not return them again:\n' + (have || '(none yet)') + '\n\nFind new openings.';
@@ -1017,16 +1031,18 @@ function scanRun_() {
     add.push({
       role: role.slice(0, 200), company: company.slice(0, 200), fit: fits.indexOf(str_(j.fit)) >= 0 ? str_(j.fit) : 'Stretch',
       pay: str_(j.pay).slice(0, 120) || 'Not listed', location: str_(j.location).slice(0, 200), what: str_(j.what).slice(0, 1000),
-      how: str_(j.how).slice(0, 1000), link: link, notes: ('Found by "Find new jobs" in the portal. ' + str_(j.notes)).slice(0, 1000), low: j.under_90k === true
+      how: str_(j.how).slice(0, 1000), link: link, notes: ((other ? 'Found by "Find other paths" in the portal. ' : 'Found by "Find new jobs" in the portal. ') + str_(j.notes)).slice(0, 1000),
+      low: !other && j.under_90k === true
     });
   });
 
   var added = withLock_(function () {
     var ss = ss_(), main = ss.getSheetByName(LEADS_TAB);
     if (!main) throw userErr_('The Sheet has no "Leads" tab.');
-    var low = ss.getSheetByName(LOW_TAB);
+    var low = ss.getSheetByName(LOW_TAB), oth = ss.getSheetByName(OTHER_TAB);
+    var newTab = function (name) { var t = ss.insertSheet(name); t.getRange(1, 1, 1, 12).setValues(main.getRange(1, 1, 1, 12).getValues()).setFontWeight('bold'); t.setFrozenRows(1); return t; };
     // Rows the nightly agent may have written meanwhile count as already found.
-    [main, low].forEach(function (sh) {
+    [main, low, oth].forEach(function (sh) {
       if (!sh || sh.getLastRow() < 2) return;
       sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(function (r) { seen['@' + jobKey_(r[1], r[0])] = 1; });
     });
@@ -1034,17 +1050,15 @@ function scanRun_() {
     add.forEach(function (j) {
       if (seen['@' + jobKey_(j.company, j.role)]) return;
       var sh = main;
-      if (j.low) {
-        if (!low) { low = ss.insertSheet(LOW_TAB); low.getRange(1, 1, 1, 12).setValues(main.getRange(1, 1, 1, 12).getValues()).setFontWeight('bold'); low.setFrozenRows(1); }
-        sh = low;
-      }
+      if (other) { if (!oth) oth = newTab(OTHER_TAB); sh = oth; }
+      else if (j.low) { if (!low) low = newTab(LOW_TAB); sh = low; }
       var lastA = sh.getRange('A:B').getValues().reduce(function (n, r, i) { return String(r[0]).trim() || String(r[1]).trim() ? i + 1 : n; }, 1);
       var row = lastA + 1;
       sh.getRange(row, 1, 1, 7).setValues([[j.role, j.company, j.fit, j.pay, j.location, j.what, j.how]]);
       sh.getRange(row, 8).setFormula('=HYPERLINK("' + j.link.replace(/"/g, '%22') + '","Open link")');
       sh.getRange(row, 9, 1, 4).setValues([['To check', j.notes, "'" + today_(), '']]);
       seen['@' + jobKey_(j.company, j.role)] = 1;
-      done.push({ role: j.role, company: j.company, list: sh === low ? 'low' : 'main' });
+      done.push({ role: j.role, company: j.company, list: sh === low ? 'low' : sh === oth ? 'other' : 'main' });
     });
     return done;
   });
@@ -1433,10 +1447,12 @@ function warmAll() {
 }
 
 /* Run from the editor: the same search as the portal's "Find new jobs now" button. */
-function scanNow() {
-  var r = scanRun_(); // no 20-minute wait when run by hand
+function scanOtherNow() { scanNow('other'); }
+
+function scanNow(mode) {
+  var r = scanRun_(mode === 'other' ? 'other' : 'main'); // no 20-minute wait when run by hand
   console.log('Found ' + r.found + ' openings; ' + r.dup + ' already in the list, ' + r.nolink + ' without a usable link.');
-  console.log(r.added.length ? 'Added ' + r.added.length + ': ' + r.added.map(function (a) { return a.role + ' at ' + a.company + (a.list === 'low' ? ' (Under 90K)' : ''); }).join('; ') : 'No new jobs this time.');
+  console.log(r.added.length ? 'Added ' + r.added.length + ': ' + r.added.map(function (a) { return a.role + ' at ' + a.company + (a.list === 'low' ? ' (Under 90K)' : a.list === 'other' ? ' (Other Paths)' : ''); }).join('; ') : 'No new jobs this time.');
 }
 
 function selfTest() {

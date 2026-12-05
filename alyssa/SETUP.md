@@ -51,6 +51,8 @@ The first run adds the portal's own columns to the `Leads` tab, **after column L
 
 **Two lists.** The portal reads the `Leads` tab (the main list) and, if it exists, an `Under 90K` tab with the same A–L headers: good-fit roles that pay less, kept apart so they never crowd the main list. The nightly search fills it; the portal shows it behind an **Under $90K** switch on the jobs page. The nightly email reads only `Leads`.
 
+**Other paths.** A third list, from an `Other Paths` tab with the same A–L headers: roles outside HR that use her people, training and hospitality operations background (restaurant GM or AGM, hotel operations, guest experience or service standards, opening-team trainer, district manager, people-and-operations roles). On that list the search button reads **Find other paths now** and adds rows only to `Other Paths`; the nightly search adds a few there too. In the Apps Script editor, `scanOtherNow` runs the same search by hand.
+
 ## 4. Deploy the backend
 
 **Deploy → New deployment** → type **Web app**:

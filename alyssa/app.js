@@ -209,17 +209,18 @@
 
   /* ================= JOBS: dashboard + list ================= */
   function viewJobs() {
-    const nLow = S.leads.filter((l) => l.list === "low").length;
-    const L = inList();
+    const nLow = S.leads.filter((l) => l.list === "low").length, nOther = S.leads.filter((l) => l.list === "other").length;
+    const L = inList(), isOther = S.f.list === "other";
+    const sc = !S.scan.list || S.scan.busy || S.scan.list === S.f.list ? S.scan : {};
     const wk = L.filter(isNew).length;
     const paid = L.map((l) => parsePay(l.pay)).filter(Boolean);
     const range = paid.length ? k(Math.min.apply(null, paid.map((p) => p.lo))) + "–" + k(Math.max.apply(null, paid.map((p) => p.hi))) : "";
-    let h = '<div class="lists" role="tablist">' + [["main", "Main list", S.leads.length - nLow], ["low", "Under $90K", nLow]].map(([v, t, n]) =>
+    let h = '<div class="lists" role="tablist">' + [["main", "Main list", S.leads.length - nLow - nOther], ["low", "Under $90K", nLow], ["other", "Other paths", nOther]].map(([v, t, n]) =>
       '<button role="tab" aria-selected="' + (S.f.list === v) + '" data-list="' + v + '">' + t + " <span>" + n + "</span></button>").join("") + "</div>";
     h += '<div class="scan"><p class="sum"><b>' + L.length + " jobs</b>" + (wk ? " · " + wk + " new since yesterday" : "") + (range ? " · pay " + range : "") + "</p>" +
-      (S.scan.busy ? '<span class="mut sm"><span class="spin"></span> Searching job boards for new openings. This takes 1–3 minutes, and you can keep browsing.</span>'
-        : '<button class="btn sm" id="scanGo">Find new jobs now</button>') + "</div>" +
-      '<p class="mut sm scanmsg">' + esc(S.scan.msg || "New jobs are also added every evening around 5:46 PM.") + "</p>";
+      (S.scan.busy ? '<span class="mut sm"><span class="spin"></span> ' + (S.scan.list === "other" ? "Searching for other paths" : "Searching job boards for new openings") + ". This takes 1–3 minutes, and you can keep browsing.</span>"
+        : '<button class="btn sm" id="scanGo">' + (isOther ? "Find other paths now" : "Find new jobs now") + "</button>") + "</div>" +
+      '<p class="mut sm scanmsg">' + esc(sc.msg || (isOther ? "Roles outside HR that use your people, training and hospitality operations experience: restaurant GM, guest experience, service and training leads, district manager. A few are added every evening." : "New jobs are also added every evening around 5:46 PM.")) + "</p>";
     h += '<div class="bar"><input type="search" id="q" placeholder="Search jobs" value="' + esc(S.f.q) + '" aria-label="Search">' +
       '<select id="fFit" aria-label="Fit"><option value="">Any fit</option>' + FITS.map((f) => '<option value="' + f + '">' + f + "</option>").join("") + "</select>" +
       '<select id="sort" aria-label="Sort"><option value="date">Newest</option><option value="pay">Highest pay</option><option value="fit">Best fit</option></select>' +
@@ -238,22 +239,23 @@
 
   /* Runs the same search as the nightly one, now, and adds what it finds to the list. */
   async function scanJobs() {
-    S.scan = { busy: true }; viewJobs();
-    const r = await call("jobs.scan");
+    const mode = S.f.list === "other" ? "other" : "main";
+    S.scan = { busy: true, list: mode }; viewJobs();
+    const r = await call("jobs.scan", { mode });
     const onJobs = () => !location.hash || location.hash === "#jobs";
-    if (!r.ok) { S.scan = { msg: r.error }; toast(r.error, 6000); if (onJobs()) viewJobs(); return; }
+    if (!r.ok) { S.scan = { msg: r.error, list: mode }; toast(r.error, 6000); if (onJobs()) viewJobs(); return; }
     S.leads = (r.leads || []).filter((l) => l && l.id);
     const add = r.added || [], low = add.filter((a) => a.list === "low").length;
-    const msg = !add.length ? "No new jobs this time. Everything it found is already in your list."
+    const msg = !add.length ? (mode === "other" ? "Nothing new this time. Everything it found is already in your lists." : "No new jobs this time. Everything it found is already in your list.")
       : "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") + ": " + add.map((a) => a.role + " at " + a.company).join("; ") + "." + (low ? " " + low + " of them went to the Under $90K list." : "");
-    S.scan = { msg };
+    S.scan = { msg, list: mode };
     toast(add.length ? "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") : "No new jobs this time", 5000);
     if (add.length && add.every((a) => a.list === "low")) S.f.list = "low";
     if (onJobs()) viewJobs();
     S.kindsAsked = false; fillKinds();
   }
 
-  const inList = () => S.leads.filter((l) => (l.list === "low" ? "low" : "main") === S.f.list);
+  const inList = () => S.leads.filter((l) => (l.list === "low" || l.list === "other" ? l.list : "main") === S.f.list);
   function drawList() {
     const f = S.f, q = f.q.trim().toLowerCase();
     const all = inList();
@@ -267,7 +269,7 @@
     const active = [f.fit, f.newOnly && "New", q && '"' + f.q.trim() + '"'].filter(Boolean);
     $("#filterNote").innerHTML = active.length ? "Showing " + L.length + " of " + all.length + ": " + esc(active.join(", ")) + ' · <button class="link" id="fClear">Show all</button>' : "";
     const fc = $("#fClear"); if (fc) fc.onclick = () => { S.f = { fit: "", newOnly: false, q: "", sort: S.f.sort, list: S.f.list }; viewJobs(); };
-    $("#list").innerHTML = !all.length ? '<div class="card empty" style="grid-column:1/-1">' + (S.f.list === "low" ? "Nothing here yet. The nightly search puts good-fit roles that pay under $90K here, apart from the main list." : "No leads yet. The nightly search adds new ones around 5:46 PM.") + "</div>"
+    $("#list").innerHTML = !all.length ? '<div class="card empty" style="grid-column:1/-1">' + (S.f.list === "low" ? "Nothing here yet. The nightly search puts good-fit roles that pay under $90K here, apart from the main list." : S.f.list === "other" ? "Nothing here yet. Tap “Find other paths now” to look for roles outside HR that fit your background, like restaurant GM, guest experience or training lead." : "No leads yet. The nightly search adds new ones around 5:46 PM.") + "</div>"
       : !L.length ? '<div class="card empty" style="grid-column:1/-1">Nothing matches those filters. <button class="link" id="clr2">Clear filters</button></div>'
       : L.map(card).join("");
     const c2 = $("#clr2"); if (c2) c2.onclick = () => { S.f = { fit: "", newOnly: false, q: "", sort: S.f.sort, list: S.f.list }; viewJobs(); };
@@ -303,7 +305,8 @@
       "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company, false, "", l.kind) +
       '<div class="pay">' + (noPay(l.pay) ? '<span class="nopay">Pay: not listed</span>' + (l.payEst ? ' <span class="est" title="' + esc(l.payEst.basis || "An estimate, not from the posting") + '">Est. ' + esc(estText(l.payEst)) + "</span>" : "") : esc(l.pay)) + "</div>" +
       '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
-      (what ? '<p class="what">' + esc(what) + "</p>" : "") + "</a>";
+      (what ? '<p class="what">' + esc(what) + "</p>" : "") +
+      (l.list === "other" && l.how ? '<p class="why"><b>Why it could suit you:</b> ' + esc(String(l.how).split(/(?<=\.)\s/)[0]) + "</p>" : "") + "</a>";
   }
 
   /* ================= ONE JOB: its dashboard ================= */
@@ -442,7 +445,7 @@
       : j.busy.commute ? '<div class="map mapph">' + spin + "</div>" : "";
     el.innerHTML = '<div class="herogrid' + (map ? "" : " nomap") + '"><div>' +
       '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
-      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div>" +
+      (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : l.list === "other" ? '<span class="pill path">Other path</span>' : "") + "</div>" +
       "<h1>" + esc(l.role) + "</h1>" + coHTML(l.company, true, l.location, l.kind) +
       '<div class="facts f3">' + (noPay(l.pay) && l.payEst ? fact("Pay · estimate", esc("~" + estText(l.payEst)) + '<span class="estnote">Not listed. ' + esc(l.payEst.basis || "") + "</span>") : fact("Pay", esc(noPay(l.pay) ? "Not listed" : l.pay))) +
       fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
