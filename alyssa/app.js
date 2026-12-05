@@ -93,9 +93,13 @@
     return '<div class="corow' + (big ? " big" : "") + '">' + chip + (kind && !k.agency ? '<span class="cokind">' + esc(kind) + "</span>" : "") + (sub ? '<span class="cosub">' + sub + "</span>" : "") + (where ? '<span class="cosub">· ' + esc(where) + "</span>" : "") + "</div>";
   }
 
+  const noPay = (p) => !String(p || "").trim() || /^\s*(pay\s+)?not\s+(listed|posted|stated|given)\.?\s*$/i.test(String(p));
+  const estText = (e) => e && e.low ? "$" + Math.round(e.low / 1000) + "K–$" + Math.round(e.high / 1000) + "K" : "";
+
   let toastT;
   function toast(m, ms) {
     const t = $("#toast"); t.textContent = m; t.classList.remove("hide");
+    if (toast.undo) { const b = document.createElement("button"); b.className = "tundo"; b.textContent = "Undo"; const fn = toast.undo; b.onclick = () => { t.classList.add("hide"); fn(); }; t.append(" ", b); toast.undo = null; }
     clearTimeout(toastT); toastT = setTimeout(() => t.classList.add("hide"), ms || 3200);
   }
   async function copy(text, what) {
@@ -159,12 +163,12 @@
 
   // Companies without a "what it is" label get one, in the background (one AI request labels them all).
   async function fillKinds() {
-    if (S.kindsAsked || !S.leads.some((l) => !l.kind && !coInfo(l.company).agency)) return;
+    if (S.kindsAsked || !S.leads.some((l) => (!l.kind && !coInfo(l.company).agency) || (noPay(l.pay) && !l.payEst))) return;
     S.kindsAsked = true;
     const r = await call("companies.kinds");
     if (!r.ok || !r.kinds) return;
     const key = (c) => String(c || "").toLowerCase().replace(/\s+/g, " ").trim();
-    S.leads.forEach((l) => { if (!l.kind) l.kind = r.kinds[key(l.company)] || ""; });
+    S.leads.forEach((l) => { if (!l.kind) l.kind = r.kinds[key(l.company)] || ""; if (noPay(l.pay) && !l.payEst && r.payEst) l.payEst = r.payEst[l.id] || null; });
     if (!location.hash || location.hash === "#jobs") drawList();
     const m = location.hash.match(/^#job\/(.+)$/);
     if (m) drawHero(decodeURIComponent(m[1]));
@@ -267,14 +271,37 @@
       : !L.length ? '<div class="card empty" style="grid-column:1/-1">Nothing matches those filters. <button class="link" id="clr2">Clear filters</button></div>'
       : L.map(card).join("");
     const c2 = $("#clr2"); if (c2) c2.onclick = () => { S.f = { fit: "", newOnly: false, q: "", sort: S.f.sort, list: S.f.list }; viewJobs(); };
+    $$("[data-del]").forEach((b) => (b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); removeJob(b.dataset.del); }));
+  }
+
+  /* Delete: gone from her list at once, with a few seconds to undo. The Sheet row stays; a Removed tab hides it. */
+  async function removeJob(id) {
+    const i = S.leads.findIndex((l) => l.id === id); if (i < 0) return;
+    const l = S.leads[i];
+    S.leads.splice(i, 1);
+    if (/^#job\//.test(location.hash)) location.hash = "#jobs"; else viewJobs();
+    const req = call("job.remove", { id });
+    let undone = false;
+    const back = async () => {
+      undone = true;
+      S.leads.splice(Math.min(i, S.leads.length), 0, l);
+      if (!location.hash || location.hash === "#jobs") viewJobs();
+      await req; // the delete lands first, then the undo
+      const u = await call("job.remove", { id, undo: true });
+      if (!u.ok) toast(u.error);
+    };
+    toast.undo = back;
+    toast("Deleted " + l.role, 7000);
+    const r = await req;
+    if (!r.ok && !undone) { toast.undo = null; S.leads.splice(Math.min(i, S.leads.length), 0, l); if (!location.hash || location.hash === "#jobs") viewJobs(); toast("Could not delete it: " + r.error, 6000); }
   }
 
   function card(l) {
     const what = String(l.what || "").split(/(?<=\.)\s/)[0];
-    return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><div class="row" style="gap:6px">' +
+    return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><button class="del" type="button" data-del="' + esc(l.id) + '" aria-label="Delete this job" title="Delete this job">✕</button><div class="row" style="gap:6px">' +
       '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div>" +
       "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company, false, "", l.kind) +
-      '<div class="pay">' + esc(l.pay || "Pay not listed") + "</div>" +
+      '<div class="pay">' + (noPay(l.pay) ? '<span class="nopay">Pay: not listed</span>' + (l.payEst ? ' <span class="est" title="' + esc(l.payEst.basis || "An estimate, not from the posting") + '">Est. ' + esc(estText(l.payEst)) + "</span>" : "") : esc(l.pay)) + "</div>" +
       '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
       (what ? '<p class="what">' + esc(what) + "</p>" : "") + "</a>";
   }
@@ -417,16 +444,18 @@
       '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
       (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div>" +
       "<h1>" + esc(l.role) + "</h1>" + coHTML(l.company, true, l.location, l.kind) +
-      '<div class="facts f3">' + fact("Pay", esc(l.pay || "Not listed")) +
+      '<div class="facts f3">' + (noPay(l.pay) && l.payEst ? fact("Pay · estimate", esc("~" + estText(l.payEst)) + '<span class="estnote">Not listed. ' + esc(l.payEst.basis || "") + "</span>") : fact("Pay", esc(noPay(l.pay) ? "Not listed" : l.pay))) +
       fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
       fact("Drive at 8 AM", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
       commuteHTML(c) +
       (j.err.commute && !c ? '<p class="mut sm" style="margin:8px 0 0">Could not map the drive. <button class="lnk" id="cmRetry">Try again</button></p>' : "") +
       '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
-      (c && safeUrl(c.directions) ? '<a class="btn x sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Directions ↗</a>' : "") + "</div>" +
+      (c && safeUrl(c.directions) ? '<a class="btn x sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Directions ↗</a>' : "") +
+      '<button class="btn x sm delbtn" type="button" id="jobDel">Delete this job</button></div>' +
       "</div>" + (map ? "<div>" + map + "</div>" : "") + "</div>" +
       (digging(j) || j.busy.peek ? '<p class="mut sm" style="margin:12px 0 0">' + spin + " Researching: fit, company, and who to contact…</p>" : "");
     const rt = $("#cmRetry"); if (rt) rt.onclick = () => runCommute(id, true);
+    const dl = $("#jobDel"); if (dl) dl.onclick = () => removeJob(id);
   }
 
   /* Shared states for the AI cards. */

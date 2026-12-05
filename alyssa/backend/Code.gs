@@ -38,6 +38,8 @@ var OUTREACH_TAB = 'Outreach';
 var COMPANY_TAB = 'Company Reads';
 var COMMUTE_TAB = 'Commutes';
 var KINDS_TAB = 'Company Kinds';
+var PAYEST_TAB = 'Pay Estimates';
+var REMOVED_TAB = 'Removed';
 
 var STATUSES = ['To check', 'Applied', 'Interviewing', 'Pass'];
 // Columns A-L, in the nightly agent's order. Read by position, never written except Status (I).
@@ -85,7 +87,8 @@ function doPost(e) {
 var ACTIONS = {
   ping: function () { return { ok: true, ai: !!prop_('ANTHROPIC_API_KEY'), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY'), home: !!prop_('HOME_ORIGIN'), aiLeft: aiLeft_() }; },
   leads: function () { return { leads: withKinds_(readLeads_()), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY') }; },
-  'companies.kinds': function () { var k = companyKinds_(); return { kinds: k, aiLeft: aiLeft_() }; },
+  'companies.kinds': function () { var k = companyKinds_(), p = payEstimates_(); return { kinds: k, payEst: p, aiLeft: aiLeft_() }; },
+  'job.remove': function (r) { return removeLead_(r.id, !!r.undo); },
   update: function (r) { return { lead: updateLead_(r.id, r.fields || {}) }; },
   'resume.get': function (r) { return getResume_(r.leadId); },
   'resume.save': function (r) { return saveResume_(r); },
@@ -1293,16 +1296,81 @@ function kindsMap_() {
   return map;
 }
 
+/* What the page gets: removed jobs left out, plus each company's label and a pay estimate where pay is not listed. */
 function withKinds_(leads) {
-  var map = {};
+  var map = {}, est = {}, gone = {};
   try { map = kindsMap_(); } catch (e) {}
-  leads.forEach(function (l) { l.kind = map[kindKey_(l.company)] || ''; });
-  return leads;
+  try { est = idMap_(PAYEST_TAB); } catch (e) {}
+  try { gone = removedIds_(); } catch (e) {}
+  return leads.filter(function (l) { return !gone[l.id]; }).map(function (l) {
+    l.kind = map[kindKey_(l.company)] || '';
+    l.payEst = noPay_(l.pay) && est[l.id] ? est[l.id] : null;
+    return l;
+  });
+}
+
+function idMap_(name) {
+  var sh = tab_(name, ['Lead ID', 'Updated at', 'JSON']), n = sh.getLastRow() - 1, map = {};
+  if (n > 0) sh.getRange(2, 1, n, 3).getValues().forEach(function (r) { try { if (cell_(r[0])) map[cell_(r[0])] = JSON.parse(r[2]); } catch (e) {} });
+  return map;
+}
+
+/* Jobs she deleted. Their Sheet rows stay as the nightly agent wrote them (and keep the search from
+   finding them again); the portal just never shows them. */
+function removedIds_() {
+  var sh = tab_(REMOVED_TAB, ['Lead ID', 'Removed at', 'Role', 'Company']), n = sh.getLastRow() - 1, map = {};
+  if (n > 0) sh.getRange(2, 1, n, 1).getValues().forEach(function (r) { if (cell_(r[0])) map[cell_(r[0])] = 1; });
+  return map;
+}
+
+function visibleLeads_() { var gone = removedIds_(); return readLeads_().filter(function (l) { return !gone[l.id]; }); }
+
+function removeLead_(id, undo) {
+  id = String(id || '');
+  if (!id) throw userErr_('Which job? Reload the page and try again.');
+  var lead = readLeads_().filter(function (l) { return l.id === id; })[0];
+  withLock_(function () {
+    var sh = tab_(REMOVED_TAB, ['Lead ID', 'Removed at', 'Role', 'Company']), n = sh.getLastRow() - 1;
+    var ids = n > 0 ? sh.getRange(2, 1, n, 1).getValues() : [];
+    for (var i = ids.length - 1; i >= 0; i--) if (cell_(ids[i][0]) === id) { if (!undo) return; sh.deleteRow(i + 2); }
+    if (!undo) sh.getRange(sh.getLastRow() + 1, 1, 1, 4).setValues([[id, "'" + now_(), "'" + (lead ? lead.role : ''), "'" + (lead ? lead.company : '')]]);
+  });
+  return { removed: !undo };
+}
+
+function noPay_(p) { return !String(p || '').trim() || /^\s*(pay\s+)?not\s+(listed|posted|stated|given)\.?\s*$/i.test(String(p)); }
+
+/* A rough pay range for jobs that list none, from the role, employer and city (the AI's general knowledge,
+   no web search). One AI call covers every job still missing one; saved in the Pay Estimates tab. */
+function payEstimates_() {
+  var est = idMap_(PAYEST_TAB), todo = visibleLeads_().filter(function (l) { return noPay_(l.pay) && !est[l.id]; });
+  if (!todo.length) return est;
+  spendAi_();
+  var out = claudeJson_({
+    system: 'You estimate typical annual base pay in US dollars for job postings that list no pay. Use the role title, the employer, ' +
+      'the kind of employer and the city, and what similar roles usually pay there in 2026. Give a realistic range, not a hopeful one, ' +
+      'with low and high as whole dollars a year (low under high, about 10-25% apart). basis is one short plain sentence on what the range ' +
+      'is based on, for example "Typical for HR managers at full-service hotels in Los Angeles." Never claim the employer published it.',
+    messages: [{ role: 'user', content: 'Jobs, one per line as id | role | employer | location:\n' +
+      todo.map(function (l) { return [l.id, l.role, l.company, l.location].join(' | '); }).join('\n') }],
+    schema: { type: 'object', additionalProperties: false, required: ['items'], properties: { items: { type: 'array', items: {
+      type: 'object', additionalProperties: false, required: ['id', 'low', 'high', 'basis'],
+      properties: { id: { type: 'string' }, low: { type: 'number' }, high: { type: 'number' }, basis: { type: 'string' } } } } } },
+    maxTokens: 3000, effort: 'low'
+  });
+  var want = {}; todo.forEach(function (l) { want[l.id] = 1; });
+  (out.items || []).forEach(function (it) {
+    var lo = Math.round(Number(it.low) / 1000) * 1000, hi = Math.round(Number(it.high) / 1000) * 1000;
+    if (!want[it.id] || !(lo >= 20000) || !(hi >= lo) || hi > 1000000) return;
+    est[it.id] = { low: lo, high: hi, basis: String(it.basis || '').slice(0, 200), generated: now_() };
+    putCache_(PAYEST_TAB, it.id, est[it.id]);
+  });
+  return est;
 }
 
 function companyKinds_() {
   var map = kindsMap_(), seen = {}, todo = [];
-  readLeads_().forEach(function (l) {
+  visibleLeads_().forEach(function (l) {
     var k = kindKey_(l.company);
     if (!k || map[k] || seen[k] || isAgency_(l.company)) return;
     seen[k] = 1; todo.push(String(l.company));
@@ -1346,7 +1414,8 @@ function warmAll() {
   WARMING_ = true;
   try {
     try { companyKinds_(); } catch (e) { console.warn('Company kinds failed: ' + (e && e.message)); }
-    readLeads_().forEach(function (lead) {
+    try { payEstimates_(); } catch (e) { console.warn('Pay estimates failed: ' + (e && e.message)); }
+    visibleLeads_().forEach(function (lead) {
       steps.forEach(function (st) {
         var tag = lead.id + ':' + st[0];
         if (failed[tag] || st[1](lead.id, lead)) return;
