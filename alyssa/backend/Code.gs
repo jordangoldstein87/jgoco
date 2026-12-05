@@ -1274,6 +1274,13 @@ function takeDraft_(id) {
    warmAll() skips anything already saved and stops before Apps Script's 6-minute limit; run it from
    the editor again until the log says nothing is left.
    A step that fails is not retried until the next day. */
+/* A recruiter's post: "Hospitality group (via Goodwin Recruiting)" or "Madison Collective (agency; client unnamed)".
+   The portal's coInfo() in app.js uses the same test. */
+function isAgency_(company) {
+  var c = String(company || ''), m = c.match(/\(([^)]*)\)\s*$/), note = m ? m[1] : '', main = m ? c.slice(0, m.index) : c;
+  return /^\s*via\s/i.test(note) || /\bagency\b|recruit|staffing|search firm/i.test(note) || /recruit|staffing/i.test(main);
+}
+
 function warmAll() {
   var start = Date.now(), done = [], left = 0;
   var props = PropertiesService.getScriptProperties();
@@ -1281,8 +1288,9 @@ function warmAll() {
   var failed = JSON.parse(props.getProperty(failKey) || '{}');
   Object.keys(props.getProperties()).forEach(function (k) { if (/^WARM_FAILED_/.test(k) && k !== failKey) props.deleteProperty(k); });
   var steps = [
-    ['contacts', function (id) { return !!cached_(CONTACTS_TAB, id); }, function (id) { findContacts_(id, false); }],
-    ['apollo', function (id) { var h = cached_(APOLLO_TAB, id); return !prop_('APOLLO_API_KEY') || !!(h && (h.v === 2 || arr_(h.people).length)); }, function (id) { apolloDig_(id, false, ''); }],
+    // Agency posts: the recruiter is the contact, so the contact search and Apollo are skipped.
+    ['contacts', function (id, lead) { return isAgency_(lead.company) || !!cached_(CONTACTS_TAB, id); }, function (id) { findContacts_(id, false); }],
+    ['apollo', function (id, lead) { var h = cached_(APOLLO_TAB, id); return isAgency_(lead.company) || !prop_('APOLLO_API_KEY') || !!(h && (h.v === 2 || arr_(h.people).length)); }, function (id) { apolloDig_(id, false, ''); }],
     ['read', function (id) { var h = cached_(READS_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { aiRead_(id, false); }],
     ['company', function (id) { var h = cached_(COMPANY_TAB, id); return !!(h && h.voice === 'you'); }, function (id) { companyRead_(id, false); }],
     ['commute', function (id) { var h = cached_(COMMUTE_TAB, id); return !!(h && (h.v === 3 || h.remote)); }, function (id) { commute_(id, false); }]
@@ -1292,7 +1300,7 @@ function warmAll() {
     readLeads_().forEach(function (lead) {
       steps.forEach(function (st) {
         var tag = lead.id + ':' + st[0];
-        if (failed[tag] || st[1](lead.id)) return;
+        if (failed[tag] || st[1](lead.id, lead)) return;
         if (Date.now() - start > 4 * 60 * 1000) { left++; return; }
         try { st[2](lead.id); done.push(tag); }
         catch (e) { failed[tag] = 1; console.warn(tag + ' failed: ' + (e && e.message)); }

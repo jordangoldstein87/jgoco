@@ -59,6 +59,40 @@
     return c.replace(/\([^)]*\)/g, "").trim() || c;
   }
 
+  // "Name (note)" split, with recruiter posts spotted: "(via X)" or "(agency; ...)".
+  function coInfo(c) {
+    c = String(c || "").trim();
+    const m = c.match(/^(.*?)\s*\(([^)]*)\)\s*$/);
+    const main = (m ? m[1] : c).trim() || c, note = m ? m[2].trim() : "";
+    // "Hospitality group" or "Chef-driven hospitality group": a description, not a name.
+    const generic = (x) => /\b(group|brand|company|client|hotel|restaurant)s?\b/i.test(x) && !/\s[A-Z]/.test(x.replace(/^\S+/, ""));
+    const via = note.match(/^via\s+(.+)$/i);
+    if (via) return { name: via[1].trim(), agency: true, client: main, clientNamed: !generic(main) };
+    if (/\bagency\b|recruit|staffing|search firm/i.test(note) || /recruit|staffing/i.test(main)) {
+      const rest = note.replace(/^\s*(recruiting\s+)?agency\s*[;,:\u2013-]?\s*/i, "");
+      const unnamed = !rest || /unnamed|not named|confidential|undisclosed/i.test(rest);
+      return { name: main, agency: true, client: unnamed ? "" : rest, clientNamed: !unnamed && !generic(rest) };
+    }
+    return { name: main, agency: false, note };
+  }
+  // "for a hospitality group they don't name" / "for Hilton" / "for a client they don't name"
+  function clientPhrase(k) {
+    if (!k.client) return "a client they don't name";
+    if (k.clientNamed) return k.client;
+    const d = k.client.charAt(0).toLowerCase() + k.client.slice(1);
+    return (/^[aeiou]/i.test(d) ? "an " : "a ") + d + " they don't name";
+  }
+  const initials = (x) => (String(x).replace(/^the\s+/i, "").match(/[A-Za-z0-9\u00C0-\u024F]+/g) || ["?"]).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+  const AV = ["#12343F", "#5F8D8B", "#1F8A6F", "#3F7FB0", "#7A5C99", "#A65A3F"];
+  const avColor = (x) => { let h = 0; for (const ch of String(x)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return AV[h % AV.length]; };
+  function coHTML(company, big, where) {
+    const k = coInfo(company);
+    const chip = '<span class="cochip' + (k.agency ? " rec" : "") + '"><span class="av"' + (k.agency ? "" : ' style="background:' + avColor(k.name) + '"') + ' aria-hidden="true">' +
+      esc(initials(k.name)) + '</span><span class="cn">' + esc(k.name) + "</span>" + (k.agency ? '<span class="rectag">Recruiter</span>' : "") + "</span>";
+    const sub = k.agency ? "Hiring for " + esc(clientPhrase(k)) : k.note ? esc(k.note) : "";
+    return '<div class="corow' + (big ? " big" : "") + '">' + chip + (sub ? '<span class="cosub">' + sub + "</span>" : "") + (where ? '<span class="cosub">· ' + esc(where) + "</span>" : "") + "</div>";
+  }
+
   let toastT;
   function toast(m, ms) {
     const t = $("#toast"); t.textContent = m; t.classList.remove("hide");
@@ -224,7 +258,7 @@
     const what = String(l.what || "").split(/(?<=\.)\s/)[0];
     return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><div class="row" style="gap:6px">' +
       '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div>" +
-      "<h3>" + esc(l.role) + '</h3><div class="co">' + esc(l.company) + "</div>" +
+      "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company) +
       '<div class="pay">' + esc(l.pay || "Pay not listed") + "</div>" +
       '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
       (what ? '<p class="what">' + esc(what) + "</p>" : "") + "</a>";
@@ -338,9 +372,10 @@
   /* Research: every step at once. Each is its own request, so none hits Apps Script's time limit.
      Apollo goes last because it looks in the companies the contact search identified. */
   const digging = (j) => !!(j.busy.read || j.busy.company || j.busy.contacts || j.busy.apollo || j.busy.commute);
+  const agencyPost = (id) => coInfo(lead(id).company).agency || !!(J(id).contacts && J(id).contacts.is_agency);
   function digMissing(id) {
-    const j = J(id);
-    return { read: !j.read, company: !j.company, contacts: !j.contacts, apollo: S.apollo && !j.apollo, commute: !j.commute };
+    const j = J(id), ag = agencyPost(id);
+    return { read: !j.read, company: !j.company, contacts: !ag && !j.contacts, apollo: !ag && S.apollo && !j.apollo, commute: !j.commute };
   }
   async function runDig(id) {
     const j = J(id), m = digMissing(id);
@@ -348,7 +383,7 @@
     if (m.company && !j.err.company) runCompany(id, false);
     if (m.commute && !j.busy.commute && !j.err.commute) runCommute(id, false);
     if (m.contacts && !j.err.contacts) await runContacts(id, false);
-    if (S.apollo && !J(id).apollo && !J(id).err.apollo && !J(id).busy.apollo) runApollo(id, false, "");
+    if (m.apollo && !J(id).apollo && !J(id).err.apollo && !J(id).busy.apollo) runApollo(id, false, "");
     drawHero(id);
   }
   const onJob = (id) => location.hash === "#job/" + encodeURIComponent(id) && $("#hero");
@@ -366,7 +401,7 @@
     el.innerHTML = '<div class="herogrid' + (map ? "" : " nomap") + '"><div>' +
       '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
       (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div>" +
-      "<h1>" + esc(l.role) + '</h1><div class="co">' + esc(l.company) + (l.location ? ' <span class="mut">· ' + esc(l.location) + "</span>" : "") + "</div>" +
+      "<h1>" + esc(l.role) + "</h1>" + coHTML(l.company, true, l.location) +
       '<div class="facts f3">' + fact("Pay", esc(l.pay || "Not listed")) +
       fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
       fact("Drive at 8 AM", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
@@ -588,12 +623,39 @@
       .map(([t, u]) => '<a class="btn o sm" href="' + esc(u) + '" target="_blank" rel="noopener">' + t + " ↗</a>").join("");
   }
 
+  function agencyLinks(n) {
+    const e = encodeURIComponent;
+    return [["LinkedIn: " + n + " recruiters", "https://www.linkedin.com/search/results/people/?keywords=" + e(n + " recruiter")],
+      ["LinkedIn: hospitality recruiters there", "https://www.linkedin.com/search/results/people/?keywords=" + e(n + " hospitality recruiter")],
+      ["Google: " + n + " on LinkedIn", "https://www.google.com/search?q=" + e('"' + n + '" recruiter site:linkedin.com/in')]]
+      .map(([t, u]) => '<a class="btn o sm" href="' + esc(u) + '" target="_blank" rel="noopener">' + esc(t) + " ↗</a>").join("");
+  }
+
+  // Agency posts: the recruiter is the contact. Nothing else is searched.
+  function agencyReach(l, ct) {
+    const k = coInfo(l.company);
+    const agName = k.agency ? k.name : (ct && ct.agency) || searchName(l.company);
+    const kk = k.agency ? k : { client: "", clientNamed: false };
+    let h = '<div class="hd"><h2>Who to contact</h2></div>' +
+      '<div class="agency"><div class="agency-hd"><span class="rectag">Recruiter</span> Recruitment agency post</div>' +
+      "<p>" + esc(agName) + " posted this job for " + esc(clientPhrase(kk)) + ". There's no hiring company to look up, so no other contacts are searched.</p>" +
+      "<p><b>Your contact is the recruiter at " + esc(agName) + ".</b> Find them on LinkedIn, and ask them who the employer is.</p></div>";
+    const word = String(agName).toLowerCase().split(/\s+/)[0] || "";
+    const R = ((ct && ct.people) || []).map((p, i) => [p, i]).filter(([p]) => /recruit|talent|agency|search|staffing/i.test(p.title + " " + p.org) || (word && String(p.org || "").toLowerCase().includes(word)));
+    if (R.length) h += '<h3 class="lbl" style="margin-top:16px">Recruiters already found</h3>' + R.map(([p, i]) => personHTML(p, i)).join("");
+    h += '<h3 class="lbl" style="margin-top:16px">Search LinkedIn yourself</h3><div class="row">' + agencyLinks(agName) + "</div>";
+    return h;
+  }
+
   function drawReach(id) {
     const j = J(id), l = lead(id), el = $("#sec-reach"); if (!el) return;
     const c = comp(id), ct = j.contacts, a = j.apollo;
     const keepFocus = document.activeElement && document.activeElement.id && el.contains(document.activeElement) ? document.activeElement.id : "";
     const AI = (ct && ct.people) || [], AP = (a && a.people) || [];
-    let h = '<div class="hd"><h2>Who to contact</h2>' + (ct ? '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
+    let h;
+    if (agencyPost(id)) h = agencyReach(l, ct);
+    else {
+    h = '<div class="hd"><h2>Who to contact</h2>' + (ct ? '<button class="btn x sm" id="ctRef">Search again</button>' : "") + "</div>";
     if (ct && ct.is_agency) h += '<p class="caveat">Agency post' + (ct.agency ? " (" + esc(ct.agency) + ")" : "") + ": the recruiter can tell you who the employer is.</p>";
     // Found emails first, then everyone else.
     const hits = [], rest = [];
@@ -610,6 +672,7 @@
     if (extra.length) h += '<ul class="bul sm" style="margin-top:10px">' + extra.map((x) => "<li>" + x + "</li>").join("") + "</ul>";
     if (AP.some((p) => !p.revealed)) h += '<p class="mut sm" style="margin-top:8px">Last names stay hidden until you get the email. ' + apolloNote() + "</p>";
     h += '<div class="pops">' + (S.apollo && !j.busy.apollo ? apolloHTML(id) : "") + pop("Search LinkedIn yourself", '<div class="row">' + searchLinks(l) + "</div>") + "</div>";
+    }
 
     if (c.open) h += '<div class="blk" id="composer"><h3>Draft email' + (c.person && c.person.name ? " to " + esc(c.person.name) : "") + "</h3>" +
       (j.busy.draft ? '<p class="mut sm"><span class="spin"></span> Drafting…</p>' : "") +
