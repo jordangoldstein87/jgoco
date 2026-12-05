@@ -85,12 +85,12 @@
   const initials = (x) => (String(x).replace(/^the\s+/i, "").match(/[A-Za-z0-9\u00C0-\u024F]+/g) || ["?"]).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   const AV = ["#12343F", "#5F8D8B", "#1F8A6F", "#3F7FB0", "#7A5C99", "#A65A3F"];
   const avColor = (x) => { let h = 0; for (const ch of String(x)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return AV[h % AV.length]; };
-  function coHTML(company, big, where) {
+  function coHTML(company, big, where, kind) {
     const k = coInfo(company);
     const chip = '<span class="cochip' + (k.agency ? " rec" : "") + '"><span class="av"' + (k.agency ? "" : ' style="background:' + avColor(k.name) + '"') + ' aria-hidden="true">' +
       esc(initials(k.name)) + '</span><span class="cn">' + esc(k.name) + "</span>" + (k.agency ? '<span class="rectag">Recruiter</span>' : "") + "</span>";
     const sub = k.agency ? "Hiring for " + esc(clientPhrase(k)) : k.note ? esc(k.note) : "";
-    return '<div class="corow' + (big ? " big" : "") + '">' + chip + (sub ? '<span class="cosub">' + sub + "</span>" : "") + (where ? '<span class="cosub">· ' + esc(where) + "</span>" : "") + "</div>";
+    return '<div class="corow' + (big ? " big" : "") + '">' + chip + (kind && !k.agency ? '<span class="cokind">' + esc(kind) + "</span>" : "") + (sub ? '<span class="cosub">' + sub + "</span>" : "") + (where ? '<span class="cosub">· ' + esc(where) + "</span>" : "") + "</div>";
   }
 
   let toastT;
@@ -153,7 +153,21 @@
     S.apollo = !!r.apollo;
     $("#gate").classList.add("hide"); $("#app").classList.remove("hide");
     route();
+    fillKinds();
     return true;
+  }
+
+  // Companies without a "what it is" label get one, in the background (one AI request labels them all).
+  async function fillKinds() {
+    if (S.kindsAsked || !S.leads.some((l) => !l.kind && !coInfo(l.company).agency)) return;
+    S.kindsAsked = true;
+    const r = await call("companies.kinds");
+    if (!r.ok || !r.kinds) return;
+    const key = (c) => String(c || "").toLowerCase().replace(/\s+/g, " ").trim();
+    S.leads.forEach((l) => { if (!l.kind) l.kind = r.kinds[key(l.company)] || ""; });
+    if (!location.hash || location.hash === "#jobs") drawList();
+    const m = location.hash.match(/^#job\/(.+)$/);
+    if (m) drawHero(decodeURIComponent(m[1]));
   }
 
   async function boot() {
@@ -232,6 +246,7 @@
     toast(add.length ? "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") : "No new jobs this time", 5000);
     if (add.length && add.every((a) => a.list === "low")) S.f.list = "low";
     if (onJobs()) viewJobs();
+    S.kindsAsked = false; fillKinds();
   }
 
   const inList = () => S.leads.filter((l) => (l.list === "low" ? "low" : "main") === S.f.list);
@@ -258,7 +273,7 @@
     const what = String(l.what || "").split(/(?<=\.)\s/)[0];
     return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><div class="row" style="gap:6px">' +
       '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div>" +
-      "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company) +
+      "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company, false, "", l.kind) +
       '<div class="pay">' + esc(l.pay || "Pay not listed") + "</div>" +
       '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
       (what ? '<p class="what">' + esc(what) + "</p>" : "") + "</a>";
@@ -401,7 +416,7 @@
     el.innerHTML = '<div class="herogrid' + (map ? "" : " nomap") + '"><div>' +
       '<div class="row" style="gap:6px"><span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit) + "</span>" +
       (isNew(l) ? '<span class="pill new">New</span>' : "") + (l.list === "low" ? '<span class="pill">Under $90K list</span>' : "") + "</div>" +
-      "<h1>" + esc(l.role) + "</h1>" + coHTML(l.company, true, l.location) +
+      "<h1>" + esc(l.role) + "</h1>" + coHTML(l.company, true, l.location, l.kind) +
       '<div class="facts f3">' + fact("Pay", esc(l.pay || "Not listed")) +
       fact("Fit", rd ? esc(rd.fit_score + " / 10") : j.busy.read ? spin : "—") +
       fact("Drive at 8 AM", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +

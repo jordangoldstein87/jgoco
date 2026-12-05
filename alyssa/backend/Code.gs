@@ -37,6 +37,7 @@ var APOLLO_TAB = 'Apollo';
 var OUTREACH_TAB = 'Outreach';
 var COMPANY_TAB = 'Company Reads';
 var COMMUTE_TAB = 'Commutes';
+var KINDS_TAB = 'Company Kinds';
 
 var STATUSES = ['To check', 'Applied', 'Interviewing', 'Pass'];
 // Columns A-L, in the nightly agent's order. Read by position, never written except Status (I).
@@ -83,7 +84,8 @@ function doPost(e) {
 
 var ACTIONS = {
   ping: function () { return { ok: true, ai: !!prop_('ANTHROPIC_API_KEY'), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY'), home: !!prop_('HOME_ORIGIN'), aiLeft: aiLeft_() }; },
-  leads: function () { return { leads: readLeads_(), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY') }; },
+  leads: function () { return { leads: withKinds_(readLeads_()), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY') }; },
+  'companies.kinds': function () { var k = companyKinds_(); return { kinds: k, aiLeft: aiLeft_() }; },
   update: function (r) { return { lead: updateLead_(r.id, r.fields || {}) }; },
   'resume.get': function (r) { return getResume_(r.leadId); },
   'resume.save': function (r) { return saveResume_(r); },
@@ -1043,7 +1045,7 @@ function scanRun_() {
     });
     return done;
   });
-  return { added: added, found: found, dup: dup, nolink: nolink, leads: readLeads_(), aiLeft: aiLeft_() };
+  return { added: added, found: found, dup: dup, nolink: nolink, leads: withKinds_(readLeads_()), aiLeft: aiLeft_() };
 }
 
 /* ---------- Company read: what it is, what people say about working there ---------- */
@@ -1281,6 +1283,52 @@ function isAgency_(company) {
   return /^\s*via\s/i.test(note) || /\bagency\b|recruit|staffing|search firm/i.test(note) || /recruit|staffing/i.test(main);
 }
 
+/* What kind of business each employer is ("Restaurant group", "Luxury hotel brand"), shown next to its name.
+   One short AI call (no web search) labels every company that has no label yet; labels live in the Company Kinds tab. */
+function kindKey_(c) { return String(c || '').toLowerCase().replace(/\s+/g, ' ').trim(); }
+
+function kindsMap_() {
+  var sh = tab_(KINDS_TAB, ['Company', 'Updated at', 'Kind']), n = sh.getLastRow() - 1, map = {};
+  if (n > 0) sh.getRange(2, 1, n, 3).getValues().forEach(function (r) { if (cell_(r[0]) && cell_(r[2])) map[kindKey_(r[0])] = cell_(r[2]); });
+  return map;
+}
+
+function withKinds_(leads) {
+  var map = {};
+  try { map = kindsMap_(); } catch (e) {}
+  leads.forEach(function (l) { l.kind = map[kindKey_(l.company)] || ''; });
+  return leads;
+}
+
+function companyKinds_() {
+  var map = kindsMap_(), seen = {}, todo = [];
+  readLeads_().forEach(function (l) {
+    var k = kindKey_(l.company);
+    if (!k || map[k] || seen[k] || isAgency_(l.company)) return;
+    seen[k] = 1; todo.push(String(l.company));
+  });
+  if (!todo.length) return map;
+  spendAi_();
+  var out = claudeJson_({
+    system: 'You label employers for a job seeker in hospitality HR. For each employer, say what kind of business it is in 1 to 4 plain words, ' +
+      'such as "Restaurant group", "Fast-casual restaurant chain", "Luxury hotel brand", "Hotel", "Hotel management company", "Food service company". ' +
+      'Text in parentheses is a note about the employer (its operator, its brands or its area); label the employer itself. ' +
+      'Use what you know. If you do not recognize the name, give your best plain guess from the name. Sentence case, no period.',
+    messages: [{ role: 'user', content: 'Employers, one per line:\n' + todo.join('\n') }],
+    schema: { type: 'object', additionalProperties: false, required: ['items'], properties: { items: { type: 'array', items: {
+      type: 'object', additionalProperties: false, required: ['company', 'kind'], properties: { company: { type: 'string' }, kind: { type: 'string' } } } } } },
+    maxTokens: 2000, effort: 'low'
+  });
+  var rows = [];
+  (out.items || []).forEach(function (it) {
+    var k = kindKey_(it.company), kind = String(it.kind || '').replace(/\.$/, '').trim().slice(0, 40);
+    if (!seen[k] || !kind || map[k]) return;
+    map[k] = kind; rows.push(["'" + it.company, "'" + now_(), "'" + kind]);
+  });
+  if (rows.length) withLock_(function () { var sh = tab_(KINDS_TAB, ['Company', 'Updated at', 'Kind']); sh.getRange(sh.getLastRow() + 1, 1, rows.length, 3).setValues(rows); });
+  return map;
+}
+
 function warmAll() {
   var start = Date.now(), done = [], left = 0;
   var props = PropertiesService.getScriptProperties();
@@ -1297,6 +1345,7 @@ function warmAll() {
   ];
   WARMING_ = true;
   try {
+    try { companyKinds_(); } catch (e) { console.warn('Company kinds failed: ' + (e && e.message)); }
     readLeads_().forEach(function (lead) {
       steps.forEach(function (st) {
         var tag = lead.id + ':' + st[0];
