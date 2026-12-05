@@ -1007,6 +1007,7 @@ function scanRun_(mode) {
     'Look for roles that match her resume and what she wants: HR manager, people and culture, HR business partner, assistant director or director of HR or people, ' +
     'training and learning and development roles, and a few hospitality operations roles as a secondary option. ') +
     'Prefer restaurant groups, hotels, multi-unit hospitality, food and beverage, retail or entertainment with hourly, multi-site teams. ' +
+    'Never return fast food or quick-service restaurants (such as El Pollo Loco, Panda Express, McDonald\'s, Taco Bell or Jack in the Box), at the restaurants or their head offices. ' +
     (home ? 'Location: within a reasonable commute of ' + home + ', or remote or hybrid. ' : 'Location: near her home area, or remote or hybrid. ') +
     'Prefer postings from the last two weeks. Skip entry-level coordinator or generalist roles, and anything that needs 10+ years as an HR director unless it is a near fit. ' +
     'Never report a search or tool failure; try other queries instead. Only include jobs you actually found, with the most direct posting link you saw. Never invent a job, a link or a pay range.\n' +
