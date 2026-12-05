@@ -130,6 +130,12 @@ main{padding:18px 0 80px}
 .lead .pay .est{font:500 13px var(--ui);color:var(--ink);background:#5F8D8B1c;border-radius:999px;padding:2px 9px;margin-left:4px;cursor:help}
 .estnote{display:block;font:400 12px/1.35 var(--ui);color:var(--mut);margin-top:4px;text-transform:none;letter-spacing:0}
 .lead{position:relative}
+.lead>.row{padding-right:34px;min-height:44px;align-items:center}
+.dring{margin-left:auto;flex:none;width:44px;height:44px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;background:#fff;border:3px solid var(--line)}
+.dring b{font:600 15px var(--ui);color:var(--ink)}
+.dring small{font:500 9.5px var(--ui);color:var(--mut);margin-top:1px;letter-spacing:.02em}
+.dring.ok{border-color:#1F8A55;background:#1F8A550d}.dring.warn{border-color:#D99A2B;background:#B8740A0d}.dring.bad{border-color:#C0503E;background:#C0503E0d}
+.dring.ok b{color:#1F8A55}.dring.bad b{color:#A9412F}.dring.warn b{color:#8a5a08}
 .lead .del{position:absolute;top:10px;right:10px;width:30px;height:30px;border-radius:50%;border:1px solid transparent;background:none;color:var(--mut);font-size:14px;line-height:1;cursor:pointer;display:grid;place-items:center}
 .lead .del:hover,.lead .del:focus-visible{background:#C0503E14;border-color:#C0503E40;color:var(--bad)}
 .delbtn{color:var(--bad)!important}

@@ -1313,15 +1313,31 @@ function kindsMap_() {
 
 /* What the page gets: removed jobs left out, plus each company's label and a pay estimate where pay is not listed. */
 function withKinds_(leads) {
-  var map = {}, est = {}, gone = {};
+  var map = {}, est = {}, gone = {}, cm = {};
   try { map = kindsMap_(); } catch (e) {}
+  try { cm = idMap_(COMMUTE_TAB); } catch (e) {}
   try { est = idMap_(PAYEST_TAB); } catch (e) {}
   try { gone = removedIds_(); } catch (e) {}
   return leads.filter(function (l) { return !gone[l.id]; }).map(function (l) {
     l.kind = map[kindKey_(l.company)] || '';
     l.payEst = noPay_(l.pay) && est[l.id] ? est[l.id] : null;
+    l.drive = avgDrive_(cm[l.id]);
     return l;
   });
+}
+
+/* One number for the job cards: the 8 AM drive there averaged with the drive home (the 4 PM and 6 PM legs averaged). */
+function avgDrive_(c) {
+  if (!c) return null;
+  if (c.remote) return 'remote';
+  var legs = arr_(c.legs), there = null, home = [];
+  legs.forEach(function (g) { if (g && g.min > 0) { if (g.dir === 'there') there = g.min; else if (g.dir === 'home') home.push(g.min); } });
+  if (there === null && c.driveAm > 0) there = c.driveAm;
+  var back = home.length ? home.reduce(function (a, b) { return a + b; }, 0) / home.length : (c.drivePm > 0 ? c.drivePm : null);
+  if (there === null && back === null) return null;
+  if (there === null) return Math.round(back);
+  if (back === null) return Math.round(there);
+  return Math.round((there + back) / 2);
 }
 
 function idMap_(name) {

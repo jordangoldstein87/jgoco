@@ -301,8 +301,8 @@
   function card(l) {
     const what = String(l.what || "").split(/(?<=\.)\s/)[0];
     return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><button class="del" type="button" data-del="' + esc(l.id) + '" aria-label="Delete this job" title="Delete this job">✕</button><div class="row" style="gap:6px">' +
-      '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + "</div>" +
-      "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company, false, "", l.kind) +
+      '<span class="pill ' + fitCls(l.fit) + '">' + esc(l.fit || "Fit?") + "</span>" + (isNew(l) ? '<span class="pill new">New</span>' : "") + driveRing(l.drive) +
+      "</div>" + "<h3>" + esc(l.role) + "</h3>" + coHTML(l.company, false, "", l.kind) +
       '<div class="pay">' + (noPay(l.pay) ? '<span class="nopay">Pay: not listed</span>' + (l.payEst ? ' <span class="est" title="' + esc(l.payEst.basis || "An estimate, not from the posting") + '">Est. ' + esc(estText(l.payEst)) + "</span>" : "") : esc(l.pay)) + "</div>" +
       '<div class="meta"><span>' + esc(l.location) + "</span><span>" + esc(found(l.dateFound)) + "</span></div>" +
       (what ? '<p class="what">' + esc(what) + "</p>" : "") +
@@ -350,6 +350,19 @@
   const sub = (label, inner, cls) => '<div class="subsec"><h3 class="lbl' + (cls ? " " + cls : "") + '">' + label + "</h3>" + inner + "</div>";
   const clock = (m) => { m = ((m % 1440) + 1440) % 1440; const h = Math.floor(m / 60), mm = m % 60; return (h % 12 || 12) + ":" + ("0" + mm).slice(-2) + (h < 12 ? " AM" : " PM"); };
   const driveTone = (m) => (m <= 30 ? "ok" : m <= 50 ? "warn" : "bad");
+  function avgDrive(c) {
+    if (!c) return null;
+    if (c.remote) return "remote";
+    const L = c.legs || [], t = L.find((g) => g.dir === "there" && g.min > 0), h = L.filter((g) => g.dir === "home" && g.min > 0).map((g) => g.min);
+    const there = t ? t.min : c.driveAm > 0 ? c.driveAm : null, back = h.length ? h.reduce((a, b) => a + b, 0) / h.length : c.drivePm > 0 ? c.drivePm : null;
+    if (there == null && back == null) return null;
+    return Math.round(there == null ? back : back == null ? there : (there + back) / 2);
+  }
+  function driveRing(d) {
+    if (d === "remote") return '<span class="dring ok" title="Remote: no commute"><b>WFH</b><small>remote</small></span>';
+    if (!(d > 0)) return "";
+    return '<span class="dring ' + driveTone(d) + '" title="Average drive: 8 AM there and the drive home, about ' + d + ' minutes each way"><b>' + d + "</b><small>min</small></span>";
+  }
   const rateTone = (v) => (v >= 4 ? "ok" : v >= 3.5 ? "acc" : v >= 3 ? "warn" : "bad");
   const pctTone = (p) => (p >= 75 ? "ok" : p >= 55 ? "warn" : "bad");
 
@@ -579,7 +592,7 @@
     const j = J(id); j.busy.commute = true; j.err.commute = ""; drawCommute(id); drawHero(id);
     const r = await call("commute", { id, refresh });
     j.busy.commute = false;
-    if (r.ok) j.commute = r.commute; else j.err.commute = r.error;
+    if (r.ok) { j.commute = r.commute; const l = lead(id); if (l) l.drive = avgDrive(r.commute); } else j.err.commute = r.error;
     if (onJob(id)) { drawCommute(id); drawHero(id); }
   }
 
