@@ -942,12 +942,12 @@ function verifyEmail_(email) {
 
 /* A web-search research call that ends in one JSON object. Server tools may pause a long turn;
    resend it as is to let the search loop carry on. */
-function webJson_(system, user, searches, fetches, what) {
+function webJson_(system, user, searches, fetches, what, effort) {
   var messages = [{ role: 'user', content: user }];
   var data;
   for (var turn = 0; turn < 3; turn++) {
     data = claude_({
-      system: system, messages: messages, effort: 'low', maxTokens: 12000,
+      system: system, messages: messages, effort: effort || 'low', maxTokens: 12000,
       tools: [{ type: 'web_search_20260209', name: 'web_search', max_uses: searches }].concat(fetches ? [{ type: 'web_fetch_20260209', name: 'web_fetch', max_uses: fetches }] : [])
     });
     if (data.stop_reason !== 'pause_turn') break;
@@ -1092,7 +1092,9 @@ var LINK_RULES_ = 'Links: the link must be the posting itself, one job on one pa
   'and give that link. Avoid Indeed, ZipRecruiter, LinkedIn and Glassdoor job links (they block the check) and copy sites that keep old jobs up ' +
   '(Teal, FindRoles, The Ladders, OysterLink, EDTech, CareerBuilder, JobTarget, Talent.com, Jooble). Skip any job whose page says it is closed, ' +
   'expired, filled or no longer accepting applications, and anything posted more than 3 weeks ago. Every link is opened after you answer: ' +
-  'a link that is dead, a search page or blocked is thrown out with its job, so only give links you are confident are live.';
+  'a link that is dead, a search page or blocked is thrown out with its job. So: find candidates with web_search, then open each one\'s ' +
+  'employer or applicant-system posting with web_fetch and keep it only if the page shows that job open now. Keep searching until you have ' +
+  'at least 4 confirmed, if they exist.';
 var SCAN_SCHEMA_HINT = '{"jobs":[{"role":"","company":"","fit":"Strongest fit | Training role | Stretch | Ops option","pay":"",' +
   '"location":"","what":"","how":"","link":"https://...","notes":"","under_90k":false}]}';
 
@@ -1128,7 +1130,7 @@ function scanRun_(mode) {
   spendAi_();
   var home = prop_('HOME_ORIGIN');
   var have = leads.map(function (l) { return '- ' + l.role + ' at ' + l.company; }).join('\n');
-  var system = rules_() + '\n\nYou are searching the web for NEW job openings for her. Use web_search with at least 6 different queries ' +
+  var system = rules_() + '\n\nYou are searching the web for NEW job openings for her. Use web_search with at least 6 different queries, and web_fetch to confirm each posting is open ' +
     '(job boards such as LinkedIn, Indeed, ZipRecruiter, Glassdoor, Culinary Agents, BuiltIn, hospitality recruiters, and company career pages). ' +
     (other ? OTHER_PATHS_ :
     'Look for roles that match her resume and what she wants: HR manager, people and culture, HR business partner, assistant director or director of HR or people, ' +
@@ -1145,7 +1147,7 @@ function scanRun_(mode) {
     'notes: posting age and anything worth knowing, short. under_90k: true when the listed pay clearly tops out under about $90K a year.\n' +
     'End with one JSON object and nothing after it, in a ```json block, shaped like: ' + SCAN_SCHEMA_HINT + '. Up to 10 jobs. If you found nothing new, return {"jobs":[]}.';
   var user = 'Today is ' + today_() + '. These jobs are already in her list, so do not return them again:\n' + (have || '(none yet)') + '\n\nFind new openings.';
-  var out = webJson_(system, user, 8, 0, 'The job search');
+  var out = webJson_(system, user, 10, 12, 'The job search', 'medium');
 
   var seen = {};
   leads.forEach(function (l) { seen[jobKey_(l.company, l.role)] = 1; });
