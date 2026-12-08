@@ -53,6 +53,8 @@ The first run adds the portal's own columns to the `Leads` tab, **after column L
 
 **Other paths.** A third list, from an `Other Paths` tab with the same A–L headers: roles outside HR that use her people, training and hospitality operations background (restaurant GM or AGM, hotel operations, guest experience or service standards, opening-team trainer, district manager, people-and-operations roles). On that list the search button reads **Find other paths now** and adds rows only to `Other Paths`; the nightly search adds a few there too. In the Apps Script editor, `scanOtherNow` runs the same search by hand.
 
+**Dead links.** Each job's posting link is opened in the background when the portal loads (at most every 12 hours a job; closed ones every 3 days), and the result is saved in a `Link Checks` tab. A job whose posting has closed (404 or 410, an "expired" or "no longer accepting applications" page, or a redirect to an error or home page), or whose link is only a search-results page, comes off her lists. The Sheet row stays, and the job comes back if a later check finds it open. Some job boards (Indeed, ZipRecruiter, CareerBuilder) block automated checks. Those jobs stay on the list with a **Find it on Google** button. **Find new jobs now** opens every link it finds and adds only the ones confirmed live. In the Apps Script editor, `checkLinksNow` checks every link and logs the result.
+
 ## 4. Deploy the backend
 
 **Deploy → New deployment** → type **Web app**:

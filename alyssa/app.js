@@ -158,7 +158,23 @@
     $("#gate").classList.add("hide"); $("#app").classList.remove("hide");
     route();
     fillKinds();
+    checkLinks();
     return true;
+  }
+
+  // Every job link is checked in the background (twice a day at most): jobs whose posting closed, or whose link
+  // is only a search page, come off the list. The Sheet keeps the rows.
+  async function checkLinks() {
+    const r = await call("links.check");
+    if (!r.ok || !Array.isArray(r.leads)) return;
+    const keep = {}; r.leads.forEach((l) => { if (l && l.id) keep[l.id] = l; });
+    const before = S.leads.length;
+    S.leads = S.leads.filter((l) => keep[l.id]).map((l) => Object.assign(l, { linkCheck: keep[l.id].linkCheck || "" }));
+    const gone = before - S.leads.length;
+    if (gone > 0) toast("Took " + gone + " closed posting" + (gone === 1 ? "" : "s") + " off your list", 5000);
+    if (!location.hash || location.hash === "#jobs") viewJobs();
+    const m = location.hash.match(/^#job\/(.+)$/);
+    if (m && lead(decodeURIComponent(m[1]))) drawHero(decodeURIComponent(m[1]));
   }
 
   // Companies without a "what it is" label get one, in the background (one AI request labels them all).
@@ -246,8 +262,10 @@
     if (!r.ok) { S.scan = { msg: r.error, list: mode }; toast(r.error, 6000); if (onJobs()) viewJobs(); return; }
     S.leads = (r.leads || []).filter((l) => l && l.id);
     const add = r.added || [], low = add.filter((a) => a.list === "low").length;
-    const msg = !add.length ? (mode === "other" ? "Nothing new this time. Everything it found is already in your lists." : "No new jobs this time. Everything it found is already in your list.")
-      : "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") + ": " + add.map((a) => a.role + " at " + a.company).join("; ") + "." + (low ? " " + low + " of them went to the Under $90K list." : "");
+    const skipped = (r.dead || 0) + (r.unchecked || 0);
+    const skipNote = skipped ? " Skipped " + skipped + " whose posting was closed or could not be confirmed live." : "";
+    const msg = (!add.length ? (mode === "other" ? "Nothing new this time." : "No new jobs this time.") + (skipped ? "" : mode === "other" ? " Everything it found is already in your lists." : " Everything it found is already in your list.")
+      : "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") + ": " + add.map((a) => a.role + " at " + a.company).join("; ") + "." + (low ? " " + low + " of them went to the Under $90K list." : "")) + skipNote;
     S.scan = { msg, list: mode };
     toast(add.length ? "Added " + add.length + " new job" + (add.length === 1 ? "" : "s") : "No new jobs this time", 5000);
     if (add.length && add.every((a) => a.list === "low")) S.f.list = "low";
@@ -298,6 +316,15 @@
     if (!r.ok && !undone) { toast.undo = null; S.leads.splice(Math.min(i, S.leads.length), 0, l); if (!location.hash || location.hash === "#jobs") viewJobs(); toast("Could not delete it: " + r.error, 6000); }
   }
 
+  // The posting link. A link on a job board that blocks our check gets a Google search beside it, in case it has closed.
+  function postingBtn(l) {
+    const u = safeUrl(l.link);
+    if (!u) return "";
+    const q = "https://www.google.com/search?q=" + encodeURIComponent(l.role + " " + String(l.company || "").replace(/\([^)]*\)/g, " ") + " job");
+    return '<a class="btn o sm" href="' + esc(u) + '" target="_blank" rel="noopener">Open the posting ↗</a>' +
+      (l.linkCheck === "blocked" ? '<a class="btn x sm" href="' + esc(q) + '" target="_blank" rel="noopener" title="This job board blocks our check, so the link may be out of date">Find it on Google ↗</a>' : "");
+  }
+
   function card(l) {
     const what = String(l.what || "").split(/(?<=\.)\s/)[0];
     return '<a class="lead" href="#job/' + encodeURIComponent(l.id) + '"><button class="del" type="button" data-del="' + esc(l.id) + '" aria-label="Delete this job" title="Delete this job">✕</button><div class="row" style="gap:6px">' +
@@ -322,7 +349,7 @@
     h += '<section class="card sec" id="sec-company"></section>';
     h += '<section class="card sec"><h2>The role</h2>' + (what.length ? bul(what, 4) : '<p class="mut sm">No description in the Sheet.</p>') +
       (what.length > 4 || l.notes ? pop("More about the role", (what.length > 4 ? bul(what.slice(4)) : "") + (l.notes ? '<p class="sm">' + esc(l.notes) + "</p>" : "")) : "") +
-      '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
+      '<div class="row" style="margin-top:12px">' + postingBtn(l) +
       '<a class="btn o sm" data-rmode="tailor" href="#resume/' + encodeURIComponent(id) + '">' + (S.tailIndex[id] ? "Open my tailored resume" : "Tailor my resume for this job") + "</a>" +
       (S.tailIndex[id] ? '<a class="btn sm" data-rmode="page" href="#resume/' + encodeURIComponent(id) + '">Edit my resume as a PDF</a>' : "") + "</div></section>";
     $("#view").innerHTML = h;
@@ -465,7 +492,7 @@
       fact("Drive at 8 AM", '<span class="' + tone + '">' + drive + "</span>") + "</div>" +
       commuteHTML(c) +
       (j.err.commute && !c ? '<p class="mut sm" style="margin:8px 0 0">Could not map the drive. <button class="lnk" id="cmRetry">Try again</button></p>' : "") +
-      '<div class="row" style="margin-top:12px">' + (safeUrl(l.link) ? '<a class="btn o sm" href="' + esc(safeUrl(l.link)) + '" target="_blank" rel="noopener">Open the posting ↗</a>' : "") +
+      '<div class="row" style="margin-top:12px">' + postingBtn(l) +
       (c && safeUrl(c.directions) ? '<a class="btn x sm" href="' + esc(safeUrl(c.directions)) + '" target="_blank" rel="noopener">Directions ↗</a>' : "") +
       '<button class="btn x sm delbtn" type="button" id="jobDel">Delete this job</button></div>' +
       "</div>" + (map ? "<div>" + map + "</div>" : "") + "</div>" +

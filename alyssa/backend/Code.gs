@@ -42,6 +42,7 @@ var COMMUTE_TAB = 'Commutes';
 var KINDS_TAB = 'Company Kinds';
 var PAYEST_TAB = 'Pay Estimates';
 var REMOVED_TAB = 'Removed';
+var LINKS_TAB = 'Link Checks';
 
 var STATUSES = ['To check', 'Applied', 'Interviewing', 'Pass'];
 // Columns A-L, in the nightly agent's order. Read by position, never written except Status (I).
@@ -91,6 +92,7 @@ var ACTIONS = {
   leads: function () { return { leads: withKinds_(readLeads_()), aiLeft: aiLeft_(), verify: !!prop_('HUNTER_API_KEY'), apollo: !!prop_('APOLLO_API_KEY') }; },
   'companies.kinds': function () { var k = companyKinds_(), p = payEstimates_(); return { kinds: k, payEst: p, aiLeft: aiLeft_() }; },
   'job.remove': function (r) { return removeLead_(r.id, !!r.undo); },
+  'links.check': function () { linkChecks_(notRemoved_(), false); return { leads: withKinds_(readLeads_()) }; },
   update: function (r) { return { lead: updateLead_(r.id, r.fields || {}) }; },
   'resume.get': function (r) { return getResume_(r.leadId); },
   'resume.save': function (r) { return saveResume_(r); },
@@ -963,9 +965,134 @@ function url_(u) { u = String(u || '').trim(); return /^https?:\/\/\S+$/i.test(u
 function arr_(a) { return Array.isArray(a) ? a : []; }
 function str_(s) { return s == null ? '' : String(s); }
 
+/* ---------- Is the posting still up? ----------
+   Every job link is opened (redirects followed by hand, so we see where it ends up) and sorted:
+   open      the page loads and says nothing about being closed
+   closed    404 or 410, a redirect to an error or "job not found" page or to the site's home page,
+             or the page says the job expired, was filled or no longer takes applications
+   search    the link is a search-results page (Indeed, LinkedIn, Glassdoor searches), not one job
+   blocked   the job board refuses automated visits (Indeed, ZipRecruiter, LinkedIn often do), so we cannot tell
+   Results live in the Link Checks tab (Lead ID / Updated at / JSON); a link is checked again after LINK_TTL_H hours. */
+var LINK_TTL_H = 12, LINK_CLOSED_TTL_H = 72;
+var LINK_UA_ = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+var SEARCH_PAGES_ = [
+  /indeed\.[a-z.]+\/(q-|jobs\b|m\/jobs|cmp\/[^/]+\/jobs)/i,
+  /linkedin\.com\/jobs\/(?!view\/)/i,
+  /glassdoor\.[a-z.]+\/Job\/.*SRCH/i,
+  /ziprecruiter\.com\/(candidate\/search|jobs-search|Jobs\/)/i,
+  /simplyhired\.[a-z.]+\/search/i,
+  /monster\.[a-z.]+\/jobs\/search/i,
+  /jobs\.crelate\.com\/portal\/[^/?#]+\/?$/i,
+  /google\.[a-z.]+\/search/i
+];
+var DEAD_PATH_ = /\/404\b|not-?found|jobnotfound|\/expired\b|[?&]error=/i;
+var DEAD_TEXT_ = new RegExp([
+  'no longer accepting applications', 'this job (has )?expired', 'job (posting )?has expired', 'job is expired',
+  '(job|position|posting|requisition|role|vacancy) (is|has been) (no longer (available|open|active|accepting)|closed|filled|removed)',
+  'no longer available', 'position has been filled', 'job not found', 'page not found', 'not available anymore',
+  'posting has closed', 'job you(\'|&#39;|’)?re looking for', 'job you are looking for', 'could not find (the|this) (job|page)'
+].join('|'), 'i');
+
+function isSearchPage_(u) { return SEARCH_PAGES_.some(function (re) { return re.test(String(u || '')); }); }
+
+function absUrl_(loc, base) {
+  loc = String(loc || '').trim();
+  if (/^https?:\/\//i.test(loc)) return loc;
+  var m = String(base).match(/^(https?:)\/\/[^/]+/i);
+  if (!m) return loc;
+  if (loc.indexOf('//') === 0) return m[1] + loc;
+  if (loc.charAt(0) === '/') return m[0] + loc;
+  return String(base).replace(/[?#].*$/, '').replace(/[^/]*$/, '') + loc;
+}
+
+/* Fetch many links at once, following up to 5 redirects each. */
+function fetchHops_(urls) {
+  var res = urls.map(function (u) { return { url: u, code: 0, final: u, body: '' }; });
+  var pending = res.map(function (_, i) { return i; });
+  for (var hop = 0; hop < 6 && pending.length; hop++) {
+    var reqs = pending.map(function (i) {
+      return { url: res[i].final, muteHttpExceptions: true, followRedirects: false,
+        headers: { 'User-Agent': LINK_UA_, 'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9' } };
+    });
+    var out = null;
+    try { out = UrlFetchApp.fetchAll(reqs); } catch (e) { out = null; } // one unreachable site fails the batch: then one by one
+    var next = [];
+    pending.forEach(function (i, k) {
+      var r = out && out[k];
+      if (!r) { try { r = UrlFetchApp.fetch(reqs[k].url, reqs[k]); } catch (e) { res[i].code = -1; return; } }
+      var code = r.getResponseCode(), h = r.getAllHeaders(), loc = h.Location || h.location;
+      res[i].code = code;
+      if (Array.isArray(loc)) loc = loc[0];
+      if (code >= 300 && code < 400 && loc) { res[i].final = absUrl_(loc, res[i].final); next.push(i); return; }
+      if (code === 200) { try { res[i].body = r.getContentText().slice(0, 400000); } catch (e) {} }
+    });
+    pending = next;
+  }
+  return res;
+}
+
+function pathOf_(u) { return String(u || '').replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, ''); }
+
+function linkVerdict_(r) {
+  if (isSearchPage_(r.url) || isSearchPage_(r.final)) return 'search';
+  if (r.code === 404 || r.code === 410 || (r.final !== r.url && DEAD_PATH_.test(r.final))) return 'closed';
+  if (r.code !== 200) return 'blocked';
+  var text = r.body.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  if (DEAD_TEXT_.test(text)) return 'closed';
+  // A job link that lands on the careers home page: the posting is gone.
+  var from = pathOf_(r.url).split('/').filter(String), to = pathOf_(r.final).split('/').filter(String);
+  if (r.final !== r.url && from.length >= 2 && /\d/.test(from.join('/')) && to.length <= 1) return 'closed';
+  if (text.length < 2500 && /captcha|are you a robot|access denied|verify you are human|enable javascript/i.test(text)) return 'blocked';
+  return 'open';
+}
+
+/* Check the links of these jobs that have no fresh check, and return every job's check by id. */
+function linkChecks_(leads, force) {
+  var map = idMap_(LINKS_TAB), now = Date.now(), todo = [];
+  leads.forEach(function (l) {
+    if (!l.link) return;
+    var c = map[l.id], ttl = (c && c.s === 'closed' ? LINK_CLOSED_TTL_H : LINK_TTL_H) * 3600000;
+    if (force || !c || c.url !== l.link || !(now - Number(c.t) < ttl)) todo.push(l);
+  });
+  if (todo.length) {
+    var got = fetchHops_(todo.map(function (l) { return l.link; })), rows = [];
+    todo.forEach(function (l, i) {
+      var r = got[i];
+      map[l.id] = { s: linkVerdict_(r), code: r.code, url: l.link, final: r.final !== l.link ? r.final.slice(0, 300) : '', t: Date.now() };
+      rows.push([l.id, map[l.id]]);
+    });
+    putMany_(LINKS_TAB, rows);
+  }
+  var out = {};
+  leads.forEach(function (l) { var c = map[l.id]; if (c && c.url === l.link) out[l.id] = { s: c.s, t: c.t }; });
+  return out;
+}
+
+/* putCache_ for many ids in one write. */
+function putMany_(name, pairs) {
+  if (!pairs.length) return;
+  withLock_(function () {
+    var sh = tab_(name, ['Lead ID', 'Updated at', 'JSON']), n = sh.getLastRow() - 1;
+    var rows = n > 0 ? sh.getRange(2, 1, n, 3).getValues() : [], at = {};
+    rows.forEach(function (r, i) { if (cell_(r[0])) at[cell_(r[0])] = i; });
+    pairs.forEach(function (p) {
+      var v = [p[0], "'" + now_(), JSON.stringify(p[1])];
+      if (at[p[0]] !== undefined) rows[at[p[0]]] = v; else { at[p[0]] = rows.length; rows.push(v); }
+    });
+    sh.getRange(2, 1, rows.length, 3).setValues(rows);
+  });
+}
+
 /* ---------- Find new jobs now: the same search the nightly agent runs, on demand ---------- */
 
 var SCAN_GAP_MIN = 20;
+var LINK_RULES_ = 'Links: the link must be the posting itself, one job on one page that is still open. Never a search-results page ' +
+  '(no Indeed /q- or /jobs?q= pages, no LinkedIn job-search pages, no Glassdoor search pages). Find the same job on the employer\'s own ' +
+  'careers site or its applicant system (iCIMS, Workday, Greenhouse, Lever, Paylocity, UKG, ADP, Workable, BambooHR, Culinary Agents, Harri) ' +
+  'and give that link. Avoid Indeed, ZipRecruiter, LinkedIn and Glassdoor job links (they block the check) and copy sites that keep old jobs up ' +
+  '(Teal, FindRoles, The Ladders, OysterLink, EDTech, CareerBuilder, JobTarget, Talent.com, Jooble). Skip any job whose page says it is closed, ' +
+  'expired, filled or no longer accepting applications, and anything posted more than 3 weeks ago. Every link is opened after you answer: ' +
+  'a link that is dead, a search page or blocked is thrown out with its job, so only give links you are confident are live.';
 var SCAN_SCHEMA_HINT = '{"jobs":[{"role":"","company":"","fit":"Strongest fit | Training role | Stretch | Ops option","pay":"",' +
   '"location":"","what":"","how":"","link":"https://...","notes":"","under_90k":false}]}';
 
@@ -1010,12 +1137,13 @@ function scanRun_(mode) {
     'Never return fast food or quick-service restaurants (such as El Pollo Loco, Panda Express, McDonald\'s, Taco Bell or Jack in the Box), at the restaurants or their head offices. ' +
     (home ? 'Location: within a reasonable commute of ' + home + ', or remote or hybrid. ' : 'Location: near her home area, or remote or hybrid. ') +
     'Prefer postings from the last two weeks. Skip entry-level coordinator or generalist roles, and anything that needs 10+ years as an HR director unless it is a near fit. ' +
-    'Never report a search or tool failure; try other queries instead. Only include jobs you actually found, with the most direct posting link you saw. Never invent a job, a link or a pay range.\n' +
+    'Never report a search or tool failure; try other queries instead. Only include jobs you actually found. Never invent a job, a link or a pay range.\n' +
+    LINK_RULES_ + '\n' +
     'Fields: fit is exactly one of Strongest fit, Training role, Stretch, Ops option. pay is the listed range as written, or "Not listed". ' +
     'what: one or two plain sentences on what the role is. ' + (other ? 'how: one or two sentences on why this could suit you, naming the parts of your background it uses, talking to her as "you". '
       : 'how: one or two sentences on how it could work for you, talking to her as "you". ') +
     'notes: posting age and anything worth knowing, short. under_90k: true when the listed pay clearly tops out under about $90K a year.\n' +
-    'End with one JSON object and nothing after it, in a ```json block, shaped like: ' + SCAN_SCHEMA_HINT + '. Up to 8 jobs. If you found nothing new, return {"jobs":[]}.';
+    'End with one JSON object and nothing after it, in a ```json block, shaped like: ' + SCAN_SCHEMA_HINT + '. Up to 10 jobs. If you found nothing new, return {"jobs":[]}.';
   var user = 'Today is ' + today_() + '. These jobs are already in her list, so do not return them again:\n' + (have || '(none yet)') + '\n\nFind new openings.';
   var out = webJson_(system, user, 8, 0, 'The job search');
 
@@ -1036,6 +1164,19 @@ function scanRun_(mode) {
       low: !other && j.under_90k === true
     });
   });
+
+  // Only live postings go in: every link is opened, and closed, search-page and unverifiable links are dropped.
+  var dead = 0, unchecked = 0;
+  if (add.length) {
+    var got = fetchHops_(add.map(function (j) { return j.link; }));
+    add = add.filter(function (j, i) {
+      var v = linkVerdict_(got[i]);
+      if (v === 'open') return true;
+      if (v === 'blocked') unchecked++; else dead++;
+      console.log('Dropped (' + v + ', ' + got[i].code + '): ' + j.role + ' at ' + j.company + ' ' + j.link);
+      return false;
+    });
+  }
 
   var added = withLock_(function () {
     var ss = ss_(), main = ss.getSheetByName(LEADS_TAB);
@@ -1063,7 +1204,7 @@ function scanRun_(mode) {
     });
     return done;
   });
-  return { added: added, found: found, dup: dup, nolink: nolink, leads: withKinds_(readLeads_()), aiLeft: aiLeft_() };
+  return { added: added, found: found, dup: dup, nolink: nolink, dead: dead, unchecked: unchecked, leads: withKinds_(readLeads_()), aiLeft: aiLeft_() };
 }
 
 /* ---------- Company read: what it is, what people say about working there ---------- */
@@ -1313,12 +1454,15 @@ function kindsMap_() {
 
 /* What the page gets: removed jobs left out, plus each company's label and a pay estimate where pay is not listed. */
 function withKinds_(leads) {
-  var map = {}, est = {}, gone = {}, cm = {};
+  var map = {}, est = {}, gone = {}, cm = {}, lk = {};
   try { map = kindsMap_(); } catch (e) {}
   try { cm = idMap_(COMMUTE_TAB); } catch (e) {}
   try { est = idMap_(PAYEST_TAB); } catch (e) {}
   try { gone = removedIds_(); } catch (e) {}
-  return leads.filter(function (l) { return !gone[l.id]; }).map(function (l) {
+  try { lk = idMap_(LINKS_TAB); } catch (e) {}
+  return leads.filter(function (l) { return !gone[l.id] && !deadLink_(lk[l.id], l); }).map(function (l) {
+    var c = lk[l.id];
+    l.linkCheck = c && c.url === l.link ? c.s : '';
     l.kind = map[kindKey_(l.company)] || '';
     l.payEst = noPay_(l.pay) && est[l.id] ? est[l.id] : null;
     l.drive = avgDrive_(cm[l.id]);
@@ -1354,7 +1498,17 @@ function removedIds_() {
   return map;
 }
 
-function visibleLeads_() { var gone = removedIds_(); return readLeads_().filter(function (l) { return !gone[l.id]; }); }
+function notRemoved_() { var gone = removedIds_(); return readLeads_().filter(function (l) { return !gone[l.id]; }); }
+
+/* A job whose posting closed, or whose only link is a search page, is off her lists (the Sheet row stays).
+   If a later check finds the link open again, the job comes back. */
+function deadLink_(c, l) { return !!(c && c.url === l.link && (c.s === 'closed' || c.s === 'search')); }
+
+function visibleLeads_() {
+  var gone = removedIds_(), lk = {};
+  try { lk = idMap_(LINKS_TAB); } catch (e) {}
+  return readLeads_().filter(function (l) { return !gone[l.id] && !deadLink_(lk[l.id], l); });
+}
 
 function removeLead_(id, undo) {
   id = String(id || '');
@@ -1474,12 +1628,19 @@ function warmCommutes() {
   console.log('Mapped ' + done + ' commutes.' + (failed.length ? ' Failed: ' + failed.join('; ') : ''));
 }
 
+/* Run from the editor: check every job's link now and log what was found. */
+function checkLinksNow() {
+  var leads = notRemoved_(), c = linkChecks_(leads, true), n = { open: 0, closed: 0, search: 0, blocked: 0 };
+  leads.forEach(function (l) { var x = c[l.id]; if (x) { n[x.s]++; if (x.s !== 'open') console.log(x.s + ': ' + l.role + ' at ' + l.company + ' (' + l.tab + ')'); } });
+  console.log('Checked ' + Object.keys(c).length + ' links: ' + n.open + ' open, ' + n.closed + ' closed, ' + n.search + ' search pages, ' + n.blocked + ' could not be checked.');
+}
+
 /* Run from the editor: the same search as the portal's "Find new jobs now" button. */
 function scanOtherNow() { scanNow('other'); }
 
 function scanNow(mode) {
   var r = scanRun_(mode === 'other' ? 'other' : 'main'); // no 20-minute wait when run by hand
-  console.log('Found ' + r.found + ' openings; ' + r.dup + ' already in the list, ' + r.nolink + ' without a usable link.');
+  console.log('Found ' + r.found + ' openings; ' + r.dup + ' already in the list, ' + r.nolink + ' without a link, ' + r.dead + ' closed or search pages, ' + r.unchecked + ' on sites that block the check.');
   console.log(r.added.length ? 'Added ' + r.added.length + ': ' + r.added.map(function (a) { return a.role + ' at ' + a.company + (a.list === 'low' ? ' (Under 90K)' : a.list === 'other' ? ' (Other Paths)' : ''); }).join('; ') : 'No new jobs this time.');
 }
 
