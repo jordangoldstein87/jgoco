@@ -1091,7 +1091,7 @@ var LINK_RULES_ = 'Links: the link must be the posting itself, one job on one pa
   'careers site or its applicant system (iCIMS, Workday, Greenhouse, Lever, Paylocity, UKG, ADP, Workable, BambooHR, Culinary Agents, Harri) ' +
   'and give that link. Avoid Indeed, ZipRecruiter, LinkedIn and Glassdoor job links (they block the check) and copy sites that keep old jobs up ' +
   '(Teal, FindRoles, The Ladders, OysterLink, EDTech, CareerBuilder, JobTarget, Talent.com, Jooble). Skip any job whose page says it is closed, ' +
-  'expired, filled or no longer accepting applications, and anything posted more than 3 weeks ago. Every link is opened after you answer: ' +
+  'expired, filled or no longer accepting applications, and anything posted more than 6 weeks ago. Every link is opened after you answer: ' +
   'a link that is dead, a search page or blocked is thrown out with its job. So: find candidates with web_search, then open each one\'s ' +
   'employer or applicant-system posting with web_fetch and keep it only if the page shows that job open now. Keep searching until you have ' +
   'at least 4 confirmed, if they exist.';
@@ -1138,7 +1138,7 @@ function scanRun_(mode) {
     'Prefer restaurant groups, hotels, multi-unit hospitality, food and beverage, retail or entertainment with hourly, multi-site teams. ' +
     'Never return fast food or quick-service restaurants (such as El Pollo Loco, Panda Express, McDonald\'s, Taco Bell or Jack in the Box), at the restaurants or their head offices. ' +
     (home ? 'Location: within a reasonable commute of ' + home + ', or remote or hybrid. ' : 'Location: near her home area, or remote or hybrid. ') +
-    'Prefer postings from the last two weeks. Skip entry-level coordinator or generalist roles, and anything that needs 10+ years as an HR director unless it is a near fit. ' +
+    'Prefer newer postings, but a job posted up to 6 weeks ago is fine if its page shows it still open. Skip entry-level coordinator or generalist roles, and anything that needs 10+ years as an HR director unless it is a near fit. ' +
     'Never report a search or tool failure; try other queries instead. Only include jobs you actually found. Never invent a job, a link or a pay range.\n' +
     LINK_RULES_ + '\n' +
     'Fields: fit is exactly one of Strongest fit, Training role, Stretch, Ops option. pay is the listed range as written, or "Not listed". ' +
